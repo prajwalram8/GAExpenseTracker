@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
+from categorizer.defaults import EntryKind
 from parser.models import (
     IsoDateStr,
     ReconciliationStatus,
@@ -17,6 +18,9 @@ from parser.models import (
 
 ApprovalStatus = Literal["PENDING", "APPROVED", "REJECTED"]
 ReviewStatus = Literal["PENDING", "APPROVED", "REJECTED"]
+MatchField = Literal["description", "bank_name", "reference"]
+MatchType = Literal["contains", "regex", "starts_with", "exact"]
+RuleDirection = Literal["any", "debit", "credit"]
 BatchUploadStatus = Literal[
     "STAGED",
     "PASSWORD_REQUIRED",
@@ -298,6 +302,14 @@ class LedgerTransactionDTO(BaseModel):
     page_number: int
     source_row_index: int
     raw_text_line: str
+    category_id: int | None
+    category_slug: str
+    category_name: str
+    category_color: str
+    entry_kind: EntryKind
+    merchant_normalized: str | None
+    matched_rule_id: int | None
+    is_manual_override: bool
     approved_at: str
 
     @classmethod
@@ -332,6 +344,20 @@ class LedgerTransactionDTO(BaseModel):
             page_number=int(rec["page_number"]),
             source_row_index=int(rec["source_row_index"]),
             raw_text_line=str(rec["raw_text_line"]),
+            category_id=(
+                int(rec["category_id"]) if rec.get("category_id") is not None else None
+            ),
+            category_slug=str(rec.get("category_slug", "uncategorized")),
+            category_name=str(rec.get("category_name", "Uncategorized")),
+            category_color=str(rec.get("category_color", "#94a3b8")),
+            entry_kind=rec.get("entry_kind", "EXPENSE"),
+            merchant_normalized=rec.get("merchant_normalized"),
+            matched_rule_id=(
+                int(rec["matched_rule_id"])
+                if rec.get("matched_rule_id") is not None
+                else None
+            ),
+            is_manual_override=bool(rec.get("is_manual_override", 0)),
             approved_at=str(rec["approved_at"]),
         )
 
@@ -344,3 +370,240 @@ class LedgerListResponseDTO(BaseModel):
     total_debits: str
     total_credits: str
     net_amount: str
+
+
+# --- Phase 3: Categories, Rules & Consumer Insights DTOs ---
+
+
+class CategoryDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: int
+    slug: str
+    name: str
+    default_entry_kind: EntryKind
+    color_hex: str
+    is_spend: bool
+    is_system: bool
+    transaction_count: int = 0
+
+    @classmethod
+    def from_record(cls, rec: dict[str, Any]) -> CategoryDTO:
+        return cls(
+            id=int(rec["id"]),
+            slug=str(rec["slug"]),
+            name=str(rec["name"]),
+            default_entry_kind=rec["default_entry_kind"],
+            color_hex=str(rec["color_hex"]),
+            is_spend=bool(rec["is_spend"]),
+            is_system=bool(rec["is_system"]),
+            transaction_count=int(rec.get("transaction_count", 0)),
+        )
+
+
+class CategoryCreateDTO(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=60)
+    default_entry_kind: EntryKind = "EXPENSE"
+    color_hex: str = Field(default="#0f766e", pattern=r"^#[0-9a-fA-F]{6}$")
+    is_spend: bool = True
+    slug: str | None = None
+
+
+class CategorizationRuleDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: int
+    name: str
+    priority: int
+    match_field: MatchField
+    match_type: MatchType
+    pattern: str
+    direction: RuleDirection
+    bank_filter: str | None
+    category_id: int
+    category_name: str
+    category_slug: str
+    category_color: str
+    entry_kind: EntryKind
+    merchant_normalized: str | None
+    is_active: bool
+    created_at: str
+
+    @classmethod
+    def from_record(cls, rec: dict[str, Any]) -> CategorizationRuleDTO:
+        return cls(
+            id=int(rec["id"]),
+            name=str(rec["name"]),
+            priority=int(rec["priority"]),
+            match_field=rec["match_field"],
+            match_type=rec["match_type"],
+            pattern=str(rec["pattern"]),
+            direction=rec["direction"],
+            bank_filter=rec.get("bank_filter"),
+            category_id=int(rec["category_id"]),
+            category_name=str(rec["category_name"]),
+            category_slug=str(rec["category_slug"]),
+            category_color=str(rec["category_color"]),
+            entry_kind=rec["entry_kind"],
+            merchant_normalized=rec.get("merchant_normalized"),
+            is_active=bool(rec["is_active"]),
+            created_at=str(rec["created_at"]),
+        )
+
+
+class RuleCreateDTO(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=100)
+    priority: int = Field(default=50, ge=1, le=9999)
+    match_field: MatchField = "description"
+    match_type: MatchType = "contains"
+    pattern: str = Field(min_length=1, max_length=300)
+    direction: RuleDirection = "any"
+    bank_filter: str | None = None
+    category_id: int = Field(ge=1)
+    entry_kind: EntryKind = "EXPENSE"
+    merchant_normalized: str | None = None
+    is_active: bool = True
+
+
+class RulePatchDTO(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    priority: int | None = Field(default=None, ge=1, le=9999)
+    match_field: MatchField | None = None
+    match_type: MatchType | None = None
+    pattern: str | None = Field(default=None, min_length=1, max_length=300)
+    direction: RuleDirection | None = None
+    bank_filter: str | None = None
+    category_id: int | None = Field(default=None, ge=1)
+    entry_kind: EntryKind | None = None
+    merchant_normalized: str | None = None
+    is_active: bool | None = None
+
+
+class ReapplyRulesResponseDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    evaluated_count: int
+    updated_count: int
+    skipped_manual_count: int
+
+
+class TransactionCategoryOverrideDTO(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    category_id: int | None = Field(default=None, ge=1)
+    entry_kind: EntryKind | None = None
+    merchant_normalized: str | None = None
+    reset_to_rule: bool = False
+
+
+class InsightsKpisDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    currency: str
+    net_spend: str
+    gross_spend: str
+    total_refunds: str
+    total_fees_interest: str
+    total_cashback: str
+    total_card_payments: str
+    transaction_count: int
+    spend_transaction_count: int
+    uncategorized_count: int
+
+
+class MonthlyTrendPointDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    month: str
+    gross_spend: str
+    refunds: str
+    fees_interest: str
+    net_spend: str
+    net_spend_minor: int
+    card_payments: str
+    cashback: str
+    tx_count: int
+    mom_change_amount: str | None
+    mom_change_pct: str | None
+
+
+class CategoryBreakdownDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    category_id: int | None
+    slug: str
+    name: str
+    color_hex: str
+    net_spend: str
+    net_spend_minor: int
+    tx_count: int
+    share_pct: str
+
+
+class TopMerchantDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    merchant: str
+    category_name: str
+    category_color: str
+    net_spend: str
+    tx_count: int
+    avg_amount: str
+    last_date: str
+
+
+class BankComparisonDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    bank_name: str
+    net_spend: str
+    fees_interest: str
+    cashback: str
+    net_benefit: str
+    card_payments: str
+    tx_count: int
+
+
+class RecurringChargeDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    merchant: str
+    category_name: str
+    months_seen: int
+    typical_amount: str
+    total_spent: str
+    last_date: str
+
+
+class SpendOutlierDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    transaction_id: int
+    transaction_date: str
+    merchant: str
+    description: str
+    category_name: str
+    bank_name: str
+    amount: str
+    category_avg: str
+    multiple_of_avg: str
+
+
+class DashboardInsightsDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    kpis: InsightsKpisDTO
+    available_currencies: list[str]
+    available_banks: list[str]
+    monthly_trend: list[MonthlyTrendPointDTO]
+    category_breakdown: list[CategoryBreakdownDTO]
+    top_merchants: list[TopMerchantDTO]
+    bank_comparison: list[BankComparisonDTO]
+    recurring_charges: list[RecurringChargeDTO]
+    outliers: list[SpendOutlierDTO]

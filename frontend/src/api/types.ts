@@ -3,6 +3,20 @@ export type ApprovalStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
 export type ReviewStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
 export type StatementType = 'checking' | 'credit_card';
 
+export type EntryKind =
+  | 'EXPENSE'
+  | 'REFUND'
+  | 'FEE_INTEREST'
+  | 'CARD_PAYMENT'
+  | 'EPP_ADJUSTMENT'
+  | 'CASHBACK'
+  | 'INCOME'
+  | 'TRANSFER';
+
+export type MatchField = 'description' | 'bank_name' | 'reference';
+export type MatchType = 'contains' | 'regex' | 'starts_with' | 'exact';
+export type RuleDirection = 'any' | 'debit' | 'credit';
+
 export type BatchUploadStatus =
   | 'STAGED'
   | 'PASSWORD_REQUIRED'
@@ -156,6 +170,14 @@ export interface LedgerTransaction {
   page_number: number;
   source_row_index: number;
   raw_text_line: string;
+  category_id: number | null;
+  category_slug: string;
+  category_name: string;
+  category_color: string;
+  entry_kind: EntryKind;
+  merchant_normalized: string | null;
+  matched_rule_id: number | null;
+  is_manual_override: boolean;
   approved_at: string;
 }
 
@@ -165,6 +187,147 @@ export interface LedgerListResponse {
   total_debits: string;
   total_credits: string;
   net_amount: string;
+}
+
+export interface CategoryItem {
+  id: number;
+  slug: string;
+  name: string;
+  default_entry_kind: EntryKind;
+  color_hex: string;
+  is_spend: boolean;
+  is_system: boolean;
+  transaction_count: number;
+}
+
+export interface CategorizationRule {
+  id: number;
+  name: string;
+  priority: number;
+  match_field: MatchField;
+  match_type: MatchType;
+  pattern: string;
+  direction: RuleDirection;
+  bank_filter: string | null;
+  category_id: number;
+  category_name: string;
+  category_slug: string;
+  category_color: string;
+  entry_kind: EntryKind;
+  merchant_normalized: string | null;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface RuleCreatePayload {
+  name: string;
+  priority: number;
+  match_field: MatchField;
+  match_type: MatchType;
+  pattern: string;
+  direction: RuleDirection;
+  bank_filter?: string | null;
+  category_id: number;
+  entry_kind: EntryKind;
+  merchant_normalized?: string | null;
+  is_active?: boolean;
+}
+
+export interface ReapplyRulesResponse {
+  evaluated_count: number;
+  updated_count: number;
+  skipped_manual_count: number;
+}
+
+export interface InsightsKpis {
+  currency: string;
+  net_spend: string;
+  gross_spend: string;
+  total_refunds: string;
+  total_fees_interest: string;
+  total_cashback: string;
+  total_card_payments: string;
+  transaction_count: number;
+  spend_transaction_count: number;
+  uncategorized_count: number;
+}
+
+export interface MonthlyTrendPoint {
+  month: string;
+  gross_spend: string;
+  refunds: string;
+  fees_interest: string;
+  net_spend: string;
+  net_spend_minor: number;
+  card_payments: string;
+  cashback: string;
+  tx_count: number;
+  mom_change_amount: string | null;
+  mom_change_pct: string | null;
+}
+
+export interface CategoryBreakdownItem {
+  category_id: number | null;
+  slug: string;
+  name: string;
+  color_hex: string;
+  net_spend: string;
+  net_spend_minor: number;
+  tx_count: number;
+  share_pct: string;
+}
+
+export interface TopMerchantItem {
+  merchant: string;
+  category_name: string;
+  category_color: string;
+  net_spend: string;
+  tx_count: number;
+  avg_amount: string;
+  last_date: string;
+}
+
+export interface BankComparisonItem {
+  bank_name: string;
+  net_spend: string;
+  fees_interest: string;
+  cashback: string;
+  net_benefit: string;
+  card_payments: string;
+  tx_count: number;
+}
+
+export interface RecurringChargeItem {
+  merchant: string;
+  category_name: string;
+  months_seen: number;
+  typical_amount: string;
+  total_spent: string;
+  last_date: string;
+}
+
+export interface SpendOutlierItem {
+  transaction_id: number;
+  transaction_date: string;
+  merchant: string;
+  description: string;
+  category_name: string;
+  bank_name: string;
+  amount: string;
+  category_avg: string;
+  multiple_of_avg: string;
+}
+
+export interface DashboardInsights {
+  kpis: InsightsKpis;
+  available_currencies: string[];
+  available_banks: string[];
+  monthly_trend: MonthlyTrendPoint[];
+  category_breakdown: CategoryBreakdownItem[];
+  top_merchants: TopMerchantItem[];
+  bank_comparison: BankComparisonItem[];
+  recurring_charges: RecurringChargeItem[];
+  outliers: SpendOutlierItem[];
 }
 
 export interface ApiErrorBody {

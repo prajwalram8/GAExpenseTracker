@@ -5,19 +5,26 @@ import {
   listStatements,
 } from './api/client';
 import type { CoverageMatrixResponse, StatementSummary } from './api/types';
+import { InsightsView } from './views/InsightsView';
 import { LedgerView } from './views/LedgerView';
+import { RulesView } from './views/RulesView';
 import { StagingReviewView } from './views/StagingReviewView';
 import { UploadView } from './views/UploadView';
 
-type ActiveTab = 'upload' | 'staging' | 'ledger';
+type ActiveTab = 'insights' | 'upload' | 'staging' | 'ledger' | 'rules';
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('upload');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('insights');
   const [health, setHealth] = useState<'checking' | 'ok' | 'err'>('checking');
   const [statements, setStatements] = useState<StatementSummary[]>([]);
   const [coverage, setCoverage] = useState<CoverageMatrixResponse | null>(null);
   const [selectedStatementId, setSelectedStatementId] = useState<number | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
+
+  // Drill-down filter state when jumping from Insights -> Approved Ledger
+  const [ledgerDrillCategoryId, setLedgerDrillCategoryId] = useState<number | null>(null);
+  const [ledgerDrillUncat, setLedgerDrillUncat] = useState(false);
+  const [ledgerDrillBank, setLedgerDrillBank] = useState('');
 
   const refreshAll = useCallback(async () => {
     try {
@@ -53,16 +60,35 @@ export function App() {
     setActiveTab('staging');
   }
 
+  function drillToLedger(opts: {
+    categoryId?: number | null;
+    uncategorizedOnly?: boolean;
+    bankName?: string;
+  }) {
+    setLedgerDrillCategoryId(opts.categoryId ?? null);
+    setLedgerDrillUncat(Boolean(opts.uncategorizedOnly));
+    setLedgerDrillBank(opts.bankName ?? '');
+    setActiveTab('ledger');
+  }
+
   return (
     <div className="app-shell">
       <header className="topbar">
         <div className="topbar-inner">
           <div className="brand">
             <span className="brand-mark">LedgerGate</span>
-            <span className="brand-subtitle">Local-First Statement Ingestion</span>
+            <span className="brand-subtitle">Local-First Expense Tracker</span>
           </div>
 
           <nav className="nav-tabs" aria-label="Primary navigation">
+            <button
+              type="button"
+              id="nav-tab-insights"
+              className={`nav-tab${activeTab === 'insights' ? ' active' : ''}`}
+              onClick={() => setActiveTab('insights')}
+            >
+              Insights
+            </button>
             <button
               type="button"
               id="nav-tab-upload"
@@ -88,14 +114,31 @@ export function App() {
               type="button"
               id="nav-tab-ledger"
               className={`nav-tab${activeTab === 'ledger' ? ' active' : ''}`}
-              onClick={() => setActiveTab('ledger')}
+              onClick={() => {
+                setLedgerDrillCategoryId(null);
+                setLedgerDrillUncat(false);
+                setLedgerDrillBank('');
+                setActiveTab('ledger');
+              }}
             >
               Approved Ledger
+            </button>
+            <button
+              type="button"
+              id="nav-tab-rules"
+              className={`nav-tab${activeTab === 'rules' ? ' active' : ''}`}
+              onClick={() => setActiveTab('rules')}
+            >
+              Rules
             </button>
           </nav>
 
           <div className="health-chip" title="Local FastAPI backend status">
-            <span className={`health-dot ${health === 'ok' ? 'ok' : health === 'err' ? 'err' : ''}`} />
+            <span
+              className={`health-dot ${
+                health === 'ok' ? 'ok' : health === 'err' ? 'err' : ''
+              }`}
+            />
             {health === 'ok'
               ? 'Local API Ready'
               : health === 'err'
@@ -106,6 +149,13 @@ export function App() {
       </header>
 
       <main className="main-container">
+        {activeTab === 'insights' && (
+          <InsightsView
+            refreshToken={refreshToken}
+            onDrillToLedger={drillToLedger}
+          />
+        )}
+
         {activeTab === 'upload' && (
           <UploadView
             coverage={coverage}
@@ -124,7 +174,21 @@ export function App() {
         )}
 
         {activeTab === 'ledger' && (
-          <LedgerView banks={bankNames} refreshToken={refreshToken} />
+          <LedgerView
+            banks={bankNames}
+            refreshToken={refreshToken}
+            initialCategoryId={ledgerDrillCategoryId}
+            initialUncategorizedOnly={ledgerDrillUncat}
+            initialBank={ledgerDrillBank}
+            onLedgerChanged={() => void refreshAll()}
+          />
+        )}
+
+        {activeTab === 'rules' && (
+          <RulesView
+            banks={bankNames}
+            onRulesApplied={() => void refreshAll()}
+          />
         )}
       </main>
     </div>

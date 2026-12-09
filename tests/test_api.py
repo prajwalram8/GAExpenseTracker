@@ -27,7 +27,7 @@ def api_client(tmp_path: Path) -> TestClient:
 def test_health_endpoint(api_client: TestClient) -> None:
     resp = api_client.get("/api/health")
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ok", "phase": "2"}
+    assert resp.json() == {"status": "ok", "phase": "3"}
 
 
 def test_single_upload_stages_clean_statement_with_exact_decimal_strings(

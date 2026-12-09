@@ -1,4 +1,4 @@
-"""Typed exception hierarchy for the PDF statement parser and staging approval workflow."""
+"""Typed exception hierarchy for the PDF statement parser, approval workflow, and categorizer."""
 
 from __future__ import annotations
 
@@ -47,3 +47,19 @@ class StatementAlreadyApprovedError(ParserError):
 
 class FlaggedApprovalRequiresOverrideError(ParserError):
     """Raised when approving a FLAGGED statement without explicit override and audit note."""
+
+
+class CategoryNotFoundError(ParserError):
+    """Raised when a requested category ID does not exist in SQLite."""
+
+
+class CategoryAlreadyExistsError(ParserError):
+    """Raised when attempting to create a category with a duplicate slug or name."""
+
+
+class RuleNotFoundError(ParserError):
+    """Raised when a requested categorization rule ID does not exist in SQLite."""
+
+
+class TransactionNotFoundError(ParserError):
+    """Raised when a requested approved ledger transaction ID does not exist in SQLite."""

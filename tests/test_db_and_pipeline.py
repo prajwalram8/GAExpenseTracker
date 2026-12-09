@@ -14,7 +14,7 @@ from tests.generate_fixtures import ENCRYPTED_FIXTURE_PASSWORD
 
 
 def test_sqlite_schema_uses_no_real_columns(temp_db: ExpenseTrackerDB) -> None:
-    for table in ("statements", "staging_transactions", "transactions"):
+    for table in ("statements", "staging_transactions", "transactions", "categories", "categorization_rules"):
         col_types = temp_db.get_column_types(table)
         assert col_types, f"Expected columns on table {table}"
         assert all(

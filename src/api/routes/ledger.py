@@ -15,6 +15,9 @@ router = APIRouter(tags=["ledger"])
 def list_ledger_transactions(
     statement_id: int | None = Query(default=None),
     bank_name: str | None = Query(default=None),
+    category_id: int | None = Query(default=None),
+    entry_kind: str | None = Query(default=None),
+    uncategorized_only: bool = Query(default=False),
     date_from: str | None = Query(default=None),
     date_to: str | None = Query(default=None),
     search: str | None = Query(default=None),
@@ -26,6 +29,9 @@ def list_ledger_transactions(
     result = db.list_approved_transactions(
         statement_id=statement_id,
         bank_name=bank_name,
+        category_id=category_id,
+        entry_kind=entry_kind,
+        uncategorized_only=uncategorized_only,
         date_from=date_from,
         date_to=date_to,
         search=search,

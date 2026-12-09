@@ -1,20 +1,27 @@
-"""Stage 6: SQLite staging and approved ledger persistence with integer minor units."""
+"""Stage 6: SQLite staging, approved ledger, and categorization persistence with integer minor units."""
 
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from categorizer.defaults import DEFAULT_CATEGORIES, DEFAULT_RULES, ENTRY_KINDS
+from categorizer.engine import classify_transaction, validate_rule_pattern
 from parser.exceptions import (
+    CategoryAlreadyExistsError,
+    CategoryNotFoundError,
     DuplicateStatementError,
     FlaggedApprovalRequiresOverrideError,
+    RuleNotFoundError,
     StagingTransactionNotFoundError,
     StatementAlreadyApprovedError,
     StatementNotFoundError,
+    TransactionNotFoundError,
 )
 from parser.models import (
     NormalizedTransaction,
@@ -29,8 +36,36 @@ from parser.models import (
 )
 from parser.validator import validate_statement
 
-_SCHEMA_SQL = """
+_ENTRY_KINDS_SQL = ", ".join(f"'{k}'" for k in ENTRY_KINDS)
+
+_SCHEMA_SQL = f"""
 PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS categories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL UNIQUE,
+    default_entry_kind TEXT NOT NULL CHECK (default_entry_kind IN ({_ENTRY_KINDS_SQL})),
+    color_hex TEXT NOT NULL,
+    is_spend INTEGER NOT NULL DEFAULT 1 CHECK (is_spend IN (0, 1)),
+    is_system INTEGER NOT NULL DEFAULT 1 CHECK (is_system IN (0, 1))
+);
+
+CREATE TABLE IF NOT EXISTS categorization_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 100,
+    match_field TEXT NOT NULL DEFAULT 'description' CHECK (match_field IN ('description', 'bank_name', 'reference')),
+    match_type TEXT NOT NULL DEFAULT 'contains' CHECK (match_type IN ('contains', 'regex', 'starts_with', 'exact')),
+    pattern TEXT NOT NULL,
+    direction TEXT NOT NULL DEFAULT 'any' CHECK (direction IN ('any', 'debit', 'credit')),
+    bank_filter TEXT,
+    category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE RESTRICT,
+    entry_kind TEXT NOT NULL CHECK (entry_kind IN ({_ENTRY_KINDS_SQL})),
+    merchant_normalized TEXT,
+    is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+    created_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS statements (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -92,6 +127,11 @@ CREATE TABLE IF NOT EXISTS transactions (
     page_number INTEGER NOT NULL,
     source_row_index INTEGER NOT NULL,
     raw_text_line TEXT NOT NULL,
+    category_id INTEGER REFERENCES categories(id),
+    entry_kind TEXT NOT NULL DEFAULT 'EXPENSE' CHECK (entry_kind IN ({_ENTRY_KINDS_SQL})),
+    merchant_normalized TEXT,
+    matched_rule_id INTEGER REFERENCES categorization_rules(id) ON DELETE SET NULL,
+    is_manual_override INTEGER NOT NULL DEFAULT 0 CHECK (is_manual_override IN (0, 1)),
     approved_at TEXT NOT NULL
 );
 
@@ -103,9 +143,16 @@ CREATE INDEX IF NOT EXISTS idx_transactions_statement_id
 
 CREATE INDEX IF NOT EXISTS idx_transactions_date
     ON transactions(transaction_date);
+
+CREATE INDEX IF NOT EXISTS idx_transactions_category
+    ON transactions(category_id);
+
+CREATE INDEX IF NOT EXISTS idx_rules_priority
+    ON categorization_rules(priority, id);
 """
 
 _UNSET = object()
+_SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
 
 
 def _serialize_issues(issues: list[ValidationIssue]) -> str:
@@ -176,25 +223,119 @@ class ExpenseTrackerDB:
         return self._conn
 
     def init_schema(self) -> None:
-        """Create statements, staging_transactions, and transactions tables (with migrations)."""
+        """Create tables, run idempotent Phase 2/3 column migrations, and seed starter rules."""
         self._conn.executescript(_SCHEMA_SQL)
         self._conn.execute("PRAGMA foreign_keys = ON;")
 
-        # Idempotent migration for Phase 1 DBs missing Phase 2 approval columns.
-        existing_cols = {
+        # Phase 2 idempotent migrations on statements.
+        stmt_cols = {
             str(r["name"])
             for r in self._conn.execute("PRAGMA table_info(statements)").fetchall()
         }
-        if "approval_status" not in existing_cols:
+        if "approval_status" not in stmt_cols:
             self._conn.execute(
                 "ALTER TABLE statements ADD COLUMN approval_status TEXT NOT NULL "
                 "DEFAULT 'PENDING' CHECK (approval_status IN ('PENDING', 'APPROVED', 'REJECTED'))"
             )
-        if "approved_at" not in existing_cols:
+        if "approved_at" not in stmt_cols:
             self._conn.execute("ALTER TABLE statements ADD COLUMN approved_at TEXT")
-        if "approval_note" not in existing_cols:
+        if "approval_note" not in stmt_cols:
             self._conn.execute("ALTER TABLE statements ADD COLUMN approval_note TEXT")
+
+        # Phase 3 idempotent migrations on transactions.
+        tx_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(transactions)").fetchall()
+        }
+        if "category_id" not in tx_cols:
+            self._conn.execute(
+                "ALTER TABLE transactions ADD COLUMN category_id INTEGER REFERENCES categories(id)"
+            )
+        if "entry_kind" not in tx_cols:
+            self._conn.execute(
+                f"ALTER TABLE transactions ADD COLUMN entry_kind TEXT NOT NULL DEFAULT 'EXPENSE' "
+                f"CHECK (entry_kind IN ({_ENTRY_KINDS_SQL}))"
+            )
+        if "merchant_normalized" not in tx_cols:
+            self._conn.execute(
+                "ALTER TABLE transactions ADD COLUMN merchant_normalized TEXT"
+            )
+        if "matched_rule_id" not in tx_cols:
+            self._conn.execute(
+                "ALTER TABLE transactions ADD COLUMN matched_rule_id INTEGER REFERENCES categorization_rules(id)"
+            )
+        if "is_manual_override" not in tx_cols:
+            self._conn.execute(
+                "ALTER TABLE transactions ADD COLUMN is_manual_override INTEGER NOT NULL DEFAULT 0 "
+                "CHECK (is_manual_override IN (0, 1))"
+            )
+
+        self._seed_defaults_if_empty()
         self._conn.commit()
+
+    def _seed_defaults_if_empty(self) -> None:
+        cat_count = int(
+            self._conn.execute("SELECT COUNT(*) AS cnt FROM categories").fetchone()["cnt"]
+        )
+        if cat_count > 0:
+            return
+
+        slug_to_id: dict[str, int] = {}
+        for spec in DEFAULT_CATEGORIES:
+            cur = self._conn.execute(
+                """
+                INSERT INTO categories (slug, name, default_entry_kind, color_hex, is_spend, is_system)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    spec.slug,
+                    spec.name,
+                    spec.default_entry_kind,
+                    spec.color_hex,
+                    1 if spec.is_spend else 0,
+                    1 if spec.is_system else 0,
+                ),
+            )
+            slug_to_id[spec.slug] = int(cur.lastrowid)
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for rule in DEFAULT_RULES:
+            cat_id = slug_to_id[rule.category_slug]
+            self._conn.execute(
+                """
+                INSERT INTO categorization_rules (
+                    name, priority, match_field, match_type, pattern,
+                    direction, bank_filter, category_id, entry_kind,
+                    merchant_normalized, is_active, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    rule.name,
+                    rule.priority,
+                    rule.match_field,
+                    rule.match_type,
+                    rule.pattern,
+                    rule.direction,
+                    rule.bank_filter,
+                    cat_id,
+                    rule.entry_kind,
+                    rule.merchant_normalized,
+                    now_iso,
+                ),
+            )
+
+    def _get_fallback_category_ids(self) -> tuple[int, int | None]:
+        rows = self._conn.execute(
+            "SELECT id, slug FROM categories WHERE slug IN ('uncategorized', 'income')"
+        ).fetchall()
+        by_slug = {str(r["slug"]): int(r["id"]) for r in rows}
+        if "uncategorized" not in by_slug:
+            self._seed_defaults_if_empty()
+            rows = self._conn.execute(
+                "SELECT id, slug FROM categories WHERE slug IN ('uncategorized', 'income')"
+            ).fetchall()
+            by_slug = {str(r["slug"]): int(r["id"]) for r in rows}
+        return by_slug["uncategorized"], by_slug.get("income")
 
     def close(self) -> None:
         self._conn.close()
@@ -759,7 +900,7 @@ class ExpenseTrackerDB:
         override_flagged: bool = False,
         approval_note: str | None = None,
     ) -> dict[str, Any]:
-        """Explicit Staging Gate: atomically commit non-rejected staged rows to `transactions`."""
+        """Explicit Staging Gate: atomically commit & auto-categorize staged rows into `transactions`."""
         stmt = self.get_statement(statement_id)
         if stmt is None:
             raise StatementNotFoundError(f"Statement {statement_id} not found.")
@@ -776,6 +917,8 @@ class ExpenseTrackerDB:
                 )
 
         approved_at = datetime.now(timezone.utc).isoformat()
+        rules = self.list_rules(active_only=True)
+        uncat_id, income_id = self._get_fallback_category_ids()
 
         with self._conn:
             staged_rows = self._conn.execute(
@@ -789,6 +932,42 @@ class ExpenseTrackerDB:
 
             active_rows = [r for r in staged_rows if r["review_status"] != "REJECTED"]
             rejected_count = len(staged_rows) - len(active_rows)
+
+            to_insert: list[tuple[Any, ...]] = []
+            for r in active_rows:
+                cls_res = classify_transaction(
+                    description=str(r["description"]),
+                    bank_name=stmt.get("bank_name"),
+                    reference=r["reference"],
+                    statement_type=str(stmt["statement_type"]),
+                    debit_minor=int(r["debit_minor"]),
+                    credit_minor=int(r["credit_minor"]),
+                    rules=rules,
+                    uncategorized_category_id=uncat_id,
+                    income_category_id=income_id,
+                )
+                to_insert.append(
+                    (
+                        int(r["id"]),
+                        statement_id,
+                        r["transaction_date"],
+                        r["post_date"],
+                        r["description"],
+                        r["reference"],
+                        int(r["debit_minor"]),
+                        int(r["credit_minor"]),
+                        int(r["signed_amount_minor"]),
+                        r["running_balance_minor"],
+                        int(r["page_number"]),
+                        int(r["source_row_index"]),
+                        r["raw_text_line"],
+                        cls_res.category_id,
+                        cls_res.entry_kind,
+                        cls_res.merchant_normalized,
+                        cls_res.matched_rule_id,
+                        approved_at,
+                    )
+                )
 
             self._conn.executemany(
                 """
@@ -806,28 +985,15 @@ class ExpenseTrackerDB:
                     page_number,
                     source_row_index,
                     raw_text_line,
+                    category_id,
+                    entry_kind,
+                    merchant_normalized,
+                    matched_rule_id,
+                    is_manual_override,
                     approved_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                 """,
-                [
-                    (
-                        int(r["id"]),
-                        statement_id,
-                        r["transaction_date"],
-                        r["post_date"],
-                        r["description"],
-                        r["reference"],
-                        int(r["debit_minor"]),
-                        int(r["credit_minor"]),
-                        int(r["signed_amount_minor"]),
-                        r["running_balance_minor"],
-                        int(r["page_number"]),
-                        int(r["source_row_index"]),
-                        r["raw_text_line"],
-                        approved_at,
-                    )
-                    for r in active_rows
-                ],
+                to_insert,
             )
 
             self._conn.execute(
@@ -870,11 +1036,442 @@ class ExpenseTrackerDB:
         with self._conn:
             self._conn.execute("DELETE FROM statements WHERE id = ?", (statement_id,))
 
+    # --- Phase 3: Categories & Categorization Rules CRUD ---
+
+    def list_categories(self) -> list[dict[str, Any]]:
+        """List all categories with their current approved transaction counts."""
+        rows = self._conn.execute(
+            """
+            SELECT
+                c.*,
+                (SELECT COUNT(*) FROM transactions t WHERE t.category_id = c.id) AS transaction_count
+            FROM categories c
+            ORDER BY c.is_spend DESC, c.name ASC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def create_category(
+        self,
+        *,
+        name: str,
+        default_entry_kind: str = "EXPENSE",
+        color_hex: str = "#0f766e",
+        is_spend: bool = True,
+        slug: str | None = None,
+    ) -> dict[str, Any]:
+        cleaned_name = name.strip()
+        if not cleaned_name:
+            raise ValueError("Category name cannot be empty.")
+        if default_entry_kind not in ENTRY_KINDS:
+            raise ValueError(f"Invalid default_entry_kind: {default_entry_kind!r}")
+        resolved_slug = (
+            _SLUG_CLEAN_RE.sub("_", (slug or cleaned_name).lower()).strip("_")
+            or "custom_category"
+        )
+        try:
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO categories (slug, name, default_entry_kind, color_hex, is_spend, is_system)
+                    VALUES (?, ?, ?, ?, ?, 0)
+                    """,
+                    (
+                        resolved_slug,
+                        cleaned_name,
+                        default_entry_kind,
+                        color_hex.strip(),
+                        1 if is_spend else 0,
+                    ),
+                )
+                cat_id = int(cur.lastrowid)
+        except sqlite3.IntegrityError as exc:
+            raise CategoryAlreadyExistsError(
+                f"Category '{cleaned_name}' (slug '{resolved_slug}') already exists."
+            ) from exc
+
+        row = self._conn.execute(
+            "SELECT c.*, 0 AS transaction_count FROM categories c WHERE c.id = ?",
+            (cat_id,),
+        ).fetchone()
+        assert row is not None
+        return dict(row)
+
+    def list_rules(self, *, active_only: bool = False) -> list[dict[str, Any]]:
+        where_sql = "WHERE r.is_active = 1" if active_only else ""
+        rows = self._conn.execute(
+            f"""
+            SELECT
+                r.*,
+                c.name AS category_name,
+                c.slug AS category_slug,
+                c.color_hex AS category_color
+            FROM categorization_rules r
+            JOIN categories c ON c.id = r.category_id
+            {where_sql}
+            ORDER BY r.priority ASC, r.id ASC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_rule(self, rule_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            """
+            SELECT
+                r.*,
+                c.name AS category_name,
+                c.slug AS category_slug,
+                c.color_hex AS category_color
+            FROM categorization_rules r
+            JOIN categories c ON c.id = r.category_id
+            WHERE r.id = ?
+            """,
+            (rule_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def create_rule(
+        self,
+        *,
+        name: str,
+        priority: int,
+        match_field: str,
+        match_type: str,
+        pattern: str,
+        direction: str,
+        category_id: int,
+        entry_kind: str,
+        merchant_normalized: str | None = None,
+        bank_filter: str | None = None,
+        is_active: bool = True,
+    ) -> dict[str, Any]:
+        validate_rule_pattern(match_type, pattern)
+        if entry_kind not in ENTRY_KINDS:
+            raise ValueError(f"Invalid entry_kind: {entry_kind!r}")
+        cat = self._conn.execute(
+            "SELECT 1 FROM categories WHERE id = ?", (category_id,)
+        ).fetchone()
+        if cat is None:
+            raise CategoryNotFoundError(f"Category {category_id} not found.")
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO categorization_rules (
+                    name, priority, match_field, match_type, pattern,
+                    direction, bank_filter, category_id, entry_kind,
+                    merchant_normalized, is_active, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    name.strip(),
+                    priority,
+                    match_field,
+                    match_type,
+                    pattern.strip(),
+                    direction,
+                    bank_filter.strip() if bank_filter and bank_filter.strip() else None,
+                    category_id,
+                    entry_kind,
+                    merchant_normalized.strip()
+                    if merchant_normalized and merchant_normalized.strip()
+                    else None,
+                    1 if is_active else 0,
+                    now_iso,
+                ),
+            )
+            rule_id = int(cur.lastrowid)
+
+        created = self.get_rule(rule_id)
+        assert created is not None
+        return created
+
+    def update_rule(
+        self,
+        rule_id: int,
+        *,
+        name: Any = _UNSET,
+        priority: Any = _UNSET,
+        match_field: Any = _UNSET,
+        match_type: Any = _UNSET,
+        pattern: Any = _UNSET,
+        direction: Any = _UNSET,
+        bank_filter: Any = _UNSET,
+        category_id: Any = _UNSET,
+        entry_kind: Any = _UNSET,
+        merchant_normalized: Any = _UNSET,
+        is_active: Any = _UNSET,
+    ) -> dict[str, Any]:
+        existing = self.get_rule(rule_id)
+        if existing is None:
+            raise RuleNotFoundError(f"Rule {rule_id} not found.")
+
+        new_name = str(name).strip() if name is not _UNSET and name is not None else existing["name"]
+        new_priority = int(priority) if priority is not _UNSET and priority is not None else int(existing["priority"])
+        new_field = str(match_field) if match_field is not _UNSET and match_field is not None else existing["match_field"]
+        new_type = str(match_type) if match_type is not _UNSET and match_type is not None else existing["match_type"]
+        new_pattern = str(pattern).strip() if pattern is not _UNSET and pattern is not None else existing["pattern"]
+        new_dir = str(direction) if direction is not _UNSET and direction is not None else existing["direction"]
+        new_cat_id = int(category_id) if category_id is not _UNSET and category_id is not None else int(existing["category_id"])
+        new_kind = str(entry_kind) if entry_kind is not _UNSET and entry_kind is not None else existing["entry_kind"]
+
+        validate_rule_pattern(new_type, new_pattern)
+        if new_kind not in ENTRY_KINDS:
+            raise ValueError(f"Invalid entry_kind: {new_kind!r}")
+        if self._conn.execute("SELECT 1 FROM categories WHERE id = ?", (new_cat_id,)).fetchone() is None:
+            raise CategoryNotFoundError(f"Category {new_cat_id} not found.")
+
+        if bank_filter is _UNSET:
+            new_bank = existing["bank_filter"]
+        elif bank_filter is None or not str(bank_filter).strip():
+            new_bank = None
+        else:
+            new_bank = str(bank_filter).strip()
+
+        if merchant_normalized is _UNSET:
+            new_merchant = existing["merchant_normalized"]
+        elif merchant_normalized is None or not str(merchant_normalized).strip():
+            new_merchant = None
+        else:
+            new_merchant = str(merchant_normalized).strip()
+
+        new_active = (
+            1 if bool(is_active) else 0
+            if is_active is not _UNSET and is_active is not None
+            else int(existing["is_active"])
+        )
+
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE categorization_rules
+                SET name = ?, priority = ?, match_field = ?, match_type = ?,
+                    pattern = ?, direction = ?, bank_filter = ?, category_id = ?,
+                    entry_kind = ?, merchant_normalized = ?, is_active = ?
+                WHERE id = ?
+                """,
+                (
+                    new_name,
+                    new_priority,
+                    new_field,
+                    new_type,
+                    new_pattern,
+                    new_dir,
+                    new_bank,
+                    new_cat_id,
+                    new_kind,
+                    new_merchant,
+                    new_active,
+                    rule_id,
+                ),
+            )
+
+        updated = self.get_rule(rule_id)
+        assert updated is not None
+        return updated
+
+    def delete_rule(self, rule_id: int) -> None:
+        if self.get_rule(rule_id) is None:
+            raise RuleNotFoundError(f"Rule {rule_id} not found.")
+        with self._conn:
+            self._conn.execute("DELETE FROM categorization_rules WHERE id = ?", (rule_id,))
+
+    def reapply_rules_to_ledger(self) -> dict[str, int]:
+        """Re-evaluate all active rules over approved transactions without manual overrides."""
+        rules = self.list_rules(active_only=True)
+        uncat_id, income_id = self._get_fallback_category_ids()
+
+        rows = self._conn.execute(
+            """
+            SELECT
+                t.id,
+                t.description,
+                t.reference,
+                t.debit_minor,
+                t.credit_minor,
+                t.category_id,
+                t.entry_kind,
+                t.merchant_normalized,
+                t.matched_rule_id,
+                t.is_manual_override,
+                s.bank_name,
+                s.statement_type
+            FROM transactions t
+            JOIN statements s ON s.id = t.statement_id
+            """
+        ).fetchall()
+
+        evaluated = 0
+        updated = 0
+        skipped_manual = 0
+
+        with self._conn:
+            for r in rows:
+                if int(r["is_manual_override"]) == 1:
+                    skipped_manual += 1
+                    continue
+                evaluated += 1
+                cls_res = classify_transaction(
+                    description=str(r["description"]),
+                    bank_name=r["bank_name"],
+                    reference=r["reference"],
+                    statement_type=str(r["statement_type"]),
+                    debit_minor=int(r["debit_minor"]),
+                    credit_minor=int(r["credit_minor"]),
+                    rules=rules,
+                    uncategorized_category_id=uncat_id,
+                    income_category_id=income_id,
+                )
+                changed = (
+                    r["category_id"] != cls_res.category_id
+                    or r["entry_kind"] != cls_res.entry_kind
+                    or r["merchant_normalized"] != cls_res.merchant_normalized
+                    or r["matched_rule_id"] != cls_res.matched_rule_id
+                )
+                if changed:
+                    updated += 1
+                    self._conn.execute(
+                        """
+                        UPDATE transactions
+                        SET category_id = ?,
+                            entry_kind = ?,
+                            merchant_normalized = ?,
+                            matched_rule_id = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            cls_res.category_id,
+                            cls_res.entry_kind,
+                            cls_res.merchant_normalized,
+                            cls_res.matched_rule_id,
+                            int(r["id"]),
+                        ),
+                    )
+
+        return {
+            "evaluated_count": evaluated,
+            "updated_count": updated,
+            "skipped_manual_count": skipped_manual,
+        }
+
+    def get_approved_transaction(self, tx_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            """
+            SELECT
+                t.*,
+                s.bank_name,
+                s.account_number_masked,
+                s.currency,
+                s.currency_minor_units,
+                s.statement_type,
+                COALESCE(c.slug, 'uncategorized') AS category_slug,
+                COALESCE(c.name, 'Uncategorized') AS category_name,
+                COALESCE(c.color_hex, '#94a3b8') AS category_color
+            FROM transactions t
+            JOIN statements s ON s.id = t.statement_id
+            LEFT JOIN categories c ON c.id = t.category_id
+            WHERE t.id = ?
+            """,
+            (tx_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return _decode_transaction_row(row, int(row["currency_minor_units"]))
+
+    def override_transaction_category(
+        self,
+        tx_id: int,
+        *,
+        category_id: int | None = None,
+        entry_kind: str | None = None,
+        merchant_normalized: str | None = None,
+        reset_to_rule: bool = False,
+    ) -> dict[str, Any]:
+        """Manually override an approved ledger transaction's category/entry_kind, or reset to auto-rules."""
+        existing = self.get_approved_transaction(tx_id)
+        if existing is None:
+            raise TransactionNotFoundError(f"Ledger transaction {tx_id} not found.")
+
+        if reset_to_rule:
+            rules = self.list_rules(active_only=True)
+            uncat_id, income_id = self._get_fallback_category_ids()
+            cls_res = classify_transaction(
+                description=str(existing["description"]),
+                bank_name=existing.get("bank_name"),
+                reference=existing.get("reference"),
+                statement_type=str(existing["statement_type"]),
+                debit_minor=int(existing["debit_minor"]),
+                credit_minor=int(existing["credit_minor"]),
+                rules=rules,
+                uncategorized_category_id=uncat_id,
+                income_category_id=income_id,
+            )
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE transactions
+                    SET category_id = ?,
+                        entry_kind = ?,
+                        merchant_normalized = ?,
+                        matched_rule_id = ?,
+                        is_manual_override = 0
+                    WHERE id = ?
+                    """,
+                    (
+                        cls_res.category_id,
+                        cls_res.entry_kind,
+                        cls_res.merchant_normalized,
+                        cls_res.matched_rule_id,
+                        tx_id,
+                    ),
+                )
+        else:
+            new_cat_id = category_id if category_id is not None else existing["category_id"]
+            if new_cat_id is None:
+                raise ValueError("category_id is required when setting a manual override.")
+            cat_row = self._conn.execute(
+                "SELECT default_entry_kind FROM categories WHERE id = ?", (new_cat_id,)
+            ).fetchone()
+            if cat_row is None:
+                raise CategoryNotFoundError(f"Category {new_cat_id} not found.")
+
+            new_kind = entry_kind if entry_kind is not None else str(cat_row["default_entry_kind"])
+            if new_kind not in ENTRY_KINDS:
+                raise ValueError(f"Invalid entry_kind: {new_kind!r}")
+
+            new_merchant = (
+                merchant_normalized.strip()
+                if merchant_normalized is not None and merchant_normalized.strip()
+                else existing.get("merchant_normalized")
+            )
+
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE transactions
+                    SET category_id = ?,
+                        entry_kind = ?,
+                        merchant_normalized = ?,
+                        matched_rule_id = NULL,
+                        is_manual_override = 1
+                    WHERE id = ?
+                    """,
+                    (new_cat_id, new_kind, new_merchant, tx_id),
+                )
+
+        updated = self.get_approved_transaction(tx_id)
+        assert updated is not None
+        return updated
+
     def list_approved_transactions(
         self,
         *,
         statement_id: int | None = None,
         bank_name: str | None = None,
+        category_id: int | None = None,
+        entry_kind: str | None = None,
+        uncategorized_only: bool = False,
         date_from: str | None = None,
         date_to: str | None = None,
         search: str | None = None,
@@ -890,6 +1487,14 @@ class ExpenseTrackerDB:
         if bank_name:
             clauses.append("s.bank_name = ?")
             params.append(bank_name)
+        if category_id is not None:
+            clauses.append("t.category_id = ?")
+            params.append(category_id)
+        if entry_kind:
+            clauses.append("t.entry_kind = ?")
+            params.append(entry_kind)
+        if uncategorized_only:
+            clauses.append("COALESCE(c.slug, 'uncategorized') = 'uncategorized'")
         if date_from:
             clauses.append("t.transaction_date >= ?")
             params.append(normalize_date(date_from))
@@ -898,14 +1503,14 @@ class ExpenseTrackerDB:
             params.append(normalize_date(date_to))
         if search and search.strip():
             clauses.append(
-                "(LOWER(t.description) LIKE ? OR LOWER(COALESCE(t.reference, '')) LIKE ?)"
+                "(LOWER(t.description) LIKE ? OR LOWER(COALESCE(t.reference, '')) LIKE ? "
+                "OR LOWER(COALESCE(t.merchant_normalized, '')) LIKE ?)"
             )
             like = f"%{search.strip().lower()}%"
-            params.extend([like, like])
+            params.extend([like, like, like])
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
-        # Compute exact Decimal totals across all matching rows (preserving currency minor units).
         agg_rows = self._conn.execute(
             f"""
             SELECT
@@ -916,6 +1521,7 @@ class ExpenseTrackerDB:
                 COALESCE(SUM(t.signed_amount_minor), 0) AS sum_signed
             FROM transactions t
             JOIN statements s ON s.id = t.statement_id
+            LEFT JOIN categories c ON c.id = t.category_id
             {where_sql}
             GROUP BY s.currency_minor_units
             """,
@@ -941,9 +1547,13 @@ class ExpenseTrackerDB:
                 s.account_number_masked,
                 s.currency,
                 s.currency_minor_units,
-                s.statement_type
+                s.statement_type,
+                COALESCE(c.slug, 'uncategorized') AS category_slug,
+                COALESCE(c.name, 'Uncategorized') AS category_name,
+                COALESCE(c.color_hex, '#94a3b8') AS category_color
             FROM transactions t
             JOIN statements s ON s.id = t.statement_id
+            LEFT JOIN categories c ON c.id = t.category_id
             {where_sql}
             ORDER BY t.transaction_date DESC, t.id DESC
             LIMIT ? OFFSET ?
@@ -972,7 +1582,14 @@ class ExpenseTrackerDB:
 
     def get_column_types(self, table_name: str) -> dict[str, str]:
         """Inspect declared SQLite column types for schema verification."""
-        if table_name not in {"statements", "staging_transactions", "transactions"}:
+        allowed = {
+            "statements",
+            "staging_transactions",
+            "transactions",
+            "categories",
+            "categorization_rules",
+        }
+        if table_name not in allowed:
             raise ValueError(f"Unknown table name: {table_name!r}")
         rows = self._conn.execute(f"PRAGMA table_info({table_name})").fetchall()
         return {str(row["name"]): str(row["type"]).upper() for row in rows}
