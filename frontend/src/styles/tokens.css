@@ -1,0 +1,47 @@
+:root {
+  /* Warm paper financial-ledger palette */
+  --bg-canvas: #f7f6f2;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f1efe9;
+  --bg-hover: #eae7df;
+
+  --ink-primary: #14191f;
+  --ink-secondary: #525d68;
+  --ink-muted: #76808a;
+
+  --border-subtle: #e5e2d9;
+  --border-strong: #cfcbb9;
+
+  /* Semantic financial status colors */
+  --accent-primary: #0f766e;
+  --accent-primary-hover: #0b5c56;
+  --accent-primary-soft: #e6f4f1;
+
+  --status-pass-fg: #0f766e;
+  --status-pass-bg: #e6f4f1;
+  --status-pass-border: #b6ded6;
+
+  --status-flag-fg: #9a5404;
+  --status-flag-bg: #fef5e7;
+  --status-flag-border: #f3d299;
+
+  --status-err-fg: #b42318;
+  --status-err-bg: #fef3f2;
+  --status-err-border: #f5c2be;
+
+  --status-neutral-fg: #475467;
+  --status-neutral-bg: #f2f4f7;
+  --status-neutral-border: #d8dee6;
+
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+
+  --shadow-sm: 0 1px 2px rgba(20, 25, 31, 0.05);
+  --shadow-md: 0 6px 18px rgba(20, 25, 31, 0.06);
+
+  --transition-fast: 140ms ease;
+}

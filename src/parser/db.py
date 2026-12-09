@@ -1,0 +1,978 @@
+"""Stage 6: SQLite staging and approved ledger persistence with integer minor units."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from parser.exceptions import (
+    DuplicateStatementError,
+    FlaggedApprovalRequiresOverrideError,
+    StagingTransactionNotFoundError,
+    StatementAlreadyApprovedError,
+    StatementNotFoundError,
+)
+from parser.models import (
+    NormalizedTransaction,
+    ParsedStatement,
+    StatementMetadata,
+    ValidationIssue,
+    ValidationReport,
+    decimal_to_minor_units,
+    minor_units_to_decimal,
+    normalize_date,
+    parse_decimal,
+)
+from parser.validator import validate_statement
+
+_SCHEMA_SQL = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS statements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_sha256 TEXT NOT NULL UNIQUE,
+    source_filename TEXT,
+    bank_name TEXT,
+    account_number_masked TEXT,
+    statement_type TEXT NOT NULL DEFAULT 'checking' CHECK (statement_type IN ('checking', 'credit_card')),
+    currency TEXT NOT NULL,
+    currency_minor_units INTEGER NOT NULL DEFAULT 2,
+    period_start TEXT NOT NULL,
+    period_end TEXT NOT NULL,
+    opening_balance_minor INTEGER NOT NULL,
+    closing_balance_minor INTEGER NOT NULL,
+    total_credits_minor INTEGER NOT NULL,
+    total_debits_minor INTEGER NOT NULL,
+    parser_name TEXT NOT NULL,
+    page_count INTEGER NOT NULL,
+    was_encrypted INTEGER NOT NULL DEFAULT 0 CHECK (was_encrypted IN (0, 1)),
+    reconciliation_status TEXT NOT NULL CHECK (reconciliation_status IN ('PASSED', 'FLAGGED')),
+    validation_errors_json TEXT NOT NULL DEFAULT '[]',
+    approval_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (approval_status IN ('PENDING', 'APPROVED', 'REJECTED')),
+    approved_at TEXT,
+    approval_note TEXT,
+    ingested_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS staging_transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    statement_id INTEGER NOT NULL REFERENCES statements(id) ON DELETE CASCADE,
+    transaction_date TEXT NOT NULL,
+    post_date TEXT,
+    description TEXT NOT NULL,
+    reference TEXT,
+    debit_minor INTEGER NOT NULL,
+    credit_minor INTEGER NOT NULL,
+    signed_amount_minor INTEGER NOT NULL,
+    running_balance_minor INTEGER,
+    page_number INTEGER NOT NULL,
+    source_row_index INTEGER NOT NULL,
+    raw_text_line TEXT NOT NULL,
+    reconciliation_status TEXT NOT NULL CHECK (reconciliation_status IN ('PASSED', 'FLAGGED')),
+    validation_errors_json TEXT NOT NULL DEFAULT '[]',
+    review_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (review_status IN ('PENDING', 'APPROVED', 'REJECTED'))
+);
+
+CREATE TABLE IF NOT EXISTS transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    staging_transaction_id INTEGER UNIQUE REFERENCES staging_transactions(id),
+    statement_id INTEGER NOT NULL REFERENCES statements(id),
+    transaction_date TEXT NOT NULL,
+    post_date TEXT,
+    description TEXT NOT NULL,
+    reference TEXT,
+    debit_minor INTEGER NOT NULL,
+    credit_minor INTEGER NOT NULL,
+    signed_amount_minor INTEGER NOT NULL,
+    running_balance_minor INTEGER,
+    page_number INTEGER NOT NULL,
+    source_row_index INTEGER NOT NULL,
+    raw_text_line TEXT NOT NULL,
+    approved_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_staging_statement_id
+    ON staging_transactions(statement_id);
+
+CREATE INDEX IF NOT EXISTS idx_transactions_statement_id
+    ON transactions(statement_id);
+
+CREATE INDEX IF NOT EXISTS idx_transactions_date
+    ON transactions(transaction_date);
+"""
+
+_UNSET = object()
+
+
+def _serialize_issues(issues: list[ValidationIssue]) -> str:
+    return json.dumps([issue.model_dump() for issue in issues], ensure_ascii=True)
+
+
+def _compute_statement_derived(record: dict[str, Any]) -> dict[str, Any]:
+    minor = int(record["currency_minor_units"])
+    opening = minor_units_to_decimal(record["opening_balance_minor"], minor)
+    closing = minor_units_to_decimal(record["closing_balance_minor"], minor)
+    credits = minor_units_to_decimal(record["total_credits_minor"], minor)
+    debits = minor_units_to_decimal(record["total_debits_minor"], minor)
+
+    if record.get("statement_type") == "credit_card":
+        computed = opening + debits - credits
+    else:
+        computed = opening + credits - debits
+
+    record["opening_balance"] = opening
+    record["closing_balance"] = closing
+    record["total_credits"] = credits
+    record["total_debits"] = debits
+    record["computed_closing_balance"] = computed
+    record["discrepancy"] = closing - computed
+    record["validation_errors"] = json.loads(record["validation_errors_json"])
+    record["issue_count"] = len(record["validation_errors"])
+    return record
+
+
+def _decode_transaction_row(row: sqlite3.Row, minor: int) -> dict[str, Any]:
+    record = dict(row)
+    record["debit"] = minor_units_to_decimal(record["debit_minor"], minor)
+    record["credit"] = minor_units_to_decimal(record["credit_minor"], minor)
+    record["signed_amount"] = minor_units_to_decimal(
+        record["signed_amount_minor"], minor
+    )
+    record["running_balance"] = (
+        minor_units_to_decimal(record["running_balance_minor"], minor)
+        if record["running_balance_minor"] is not None
+        else None
+    )
+    if "validation_errors_json" in record:
+        record["validation_errors"] = json.loads(record["validation_errors_json"])
+    return record
+
+
+class ExpenseTrackerDB:
+    """Local-first SQLite repository enforcing the staging gate and integer minor-unit math."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode = WAL;")
+        self._conn.execute("PRAGMA busy_timeout = 5000;")
+        self._conn.execute("PRAGMA foreign_keys = ON;")
+
+    def __enter__(self) -> ExpenseTrackerDB:
+        self.init_schema()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        return self._conn
+
+    def init_schema(self) -> None:
+        """Create statements, staging_transactions, and transactions tables (with migrations)."""
+        self._conn.executescript(_SCHEMA_SQL)
+        self._conn.execute("PRAGMA foreign_keys = ON;")
+
+        # Idempotent migration for Phase 1 DBs missing Phase 2 approval columns.
+        existing_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(statements)").fetchall()
+        }
+        if "approval_status" not in existing_cols:
+            self._conn.execute(
+                "ALTER TABLE statements ADD COLUMN approval_status TEXT NOT NULL "
+                "DEFAULT 'PENDING' CHECK (approval_status IN ('PENDING', 'APPROVED', 'REJECTED'))"
+            )
+        if "approved_at" not in existing_cols:
+            self._conn.execute("ALTER TABLE statements ADD COLUMN approved_at TEXT")
+        if "approval_note" not in existing_cols:
+            self._conn.execute("ALTER TABLE statements ADD COLUMN approval_note TEXT")
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def statement_exists(self, file_sha256: str) -> bool:
+        """Return True if a statement with the given raw SHA-256 hash already exists."""
+        row = self._conn.execute(
+            "SELECT 1 FROM statements WHERE file_sha256 = ? LIMIT 1",
+            (file_sha256,),
+        ).fetchone()
+        return row is not None
+
+    def save_staged_statement(
+        self,
+        *,
+        file_sha256: str,
+        source_filename: str | None,
+        was_encrypted: bool,
+        parsed: ParsedStatement,
+        report: ValidationReport,
+    ) -> int:
+        """Atomically persist a parsed statement into statements & staging_transactions.
+
+        Staging Gate: This method NEVER writes to the approved `transactions` ledger.
+        """
+        if self.statement_exists(file_sha256):
+            raise DuplicateStatementError(file_sha256)
+
+        meta = parsed.metadata
+        minor = meta.currency_minor_units
+        ingested_at = datetime.now(timezone.utc).isoformat()
+
+        row_issues_map: dict[int, list[ValidationIssue]] = {}
+        statement_level_issues: list[ValidationIssue] = []
+        for issue in report.issues:
+            if issue.source_row_index is not None:
+                row_issues_map.setdefault(issue.source_row_index, []).append(issue)
+            else:
+                statement_level_issues.append(issue)
+
+        has_any_row_specific_errors = any(
+            issue.severity == "ERROR"
+            for issues in row_issues_map.values()
+            for issue in issues
+        )
+
+        try:
+            with self._conn:
+                cursor = self._conn.execute(
+                    """
+                    INSERT INTO statements (
+                        file_sha256,
+                        source_filename,
+                        bank_name,
+                        account_number_masked,
+                        statement_type,
+                        currency,
+                        currency_minor_units,
+                        period_start,
+                        period_end,
+                        opening_balance_minor,
+                        closing_balance_minor,
+                        total_credits_minor,
+                        total_debits_minor,
+                        parser_name,
+                        page_count,
+                        was_encrypted,
+                        reconciliation_status,
+                        validation_errors_json,
+                        approval_status,
+                        ingested_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
+                    """,
+                    (
+                        file_sha256,
+                        source_filename,
+                        meta.bank_name,
+                        meta.account_number_masked,
+                        meta.statement_type,
+                        meta.currency,
+                        minor,
+                        meta.period_start,
+                        meta.period_end,
+                        decimal_to_minor_units(meta.opening_balance, minor),
+                        decimal_to_minor_units(meta.closing_balance, minor),
+                        decimal_to_minor_units(report.total_credits, minor),
+                        decimal_to_minor_units(report.total_debits, minor),
+                        meta.parser_name,
+                        meta.page_count,
+                        1 if was_encrypted else 0,
+                        report.status,
+                        _serialize_issues(report.issues),
+                        ingested_at,
+                    ),
+                )
+                statement_id = int(cursor.lastrowid)
+
+                staging_rows: list[tuple[Any, ...]] = []
+                for txn in parsed.transactions:
+                    txn_issues = row_issues_map.get(txn.source_row_index, [])
+                    if txn_issues:
+                        row_status = (
+                            "FLAGGED"
+                            if any(i.severity == "ERROR" for i in txn_issues)
+                            else "PASSED"
+                        )
+                        row_errors_json = _serialize_issues(txn_issues)
+                    elif report.status == "FLAGGED" and not has_any_row_specific_errors:
+                        row_status = "FLAGGED"
+                        row_errors_json = _serialize_issues(statement_level_issues)
+                    else:
+                        row_status = "PASSED"
+                        row_errors_json = "[]"
+
+                    signed_val = (
+                        txn.signed_amount
+                        if txn.signed_amount is not None
+                        else txn.credit - txn.debit
+                    )
+                    balance_minor = (
+                        decimal_to_minor_units(txn.running_balance, minor)
+                        if txn.running_balance is not None
+                        else None
+                    )
+                    staging_rows.append(
+                        (
+                            statement_id,
+                            txn.transaction_date,
+                            txn.post_date,
+                            txn.description,
+                            txn.reference,
+                            decimal_to_minor_units(txn.debit, minor),
+                            decimal_to_minor_units(txn.credit, minor),
+                            decimal_to_minor_units(signed_val, minor),
+                            balance_minor,
+                            txn.page_number,
+                            txn.source_row_index,
+                            txn.raw_text_line,
+                            row_status,
+                            row_errors_json,
+                        )
+                    )
+
+                self._conn.executemany(
+                    """
+                    INSERT INTO staging_transactions (
+                        statement_id,
+                        transaction_date,
+                        post_date,
+                        description,
+                        reference,
+                        debit_minor,
+                        credit_minor,
+                        signed_amount_minor,
+                        running_balance_minor,
+                        page_number,
+                        source_row_index,
+                        raw_text_line,
+                        reconciliation_status,
+                        validation_errors_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    staging_rows,
+                )
+        except sqlite3.IntegrityError as exc:
+            if "file_sha256" in str(exc) or self.statement_exists(file_sha256):
+                raise DuplicateStatementError(file_sha256) from exc
+            raise
+
+        return statement_id
+
+    def get_statement(self, statement_id: int) -> dict[str, Any] | None:
+        """Fetch a statement row by ID with decoded balances, counts, and validation issues."""
+        row = self._conn.execute(
+            """
+            SELECT
+                s.*,
+                (SELECT COUNT(*) FROM staging_transactions st WHERE st.statement_id = s.id) AS transaction_count,
+                (SELECT COUNT(*) FROM staging_transactions st WHERE st.statement_id = s.id AND st.review_status = 'REJECTED') AS rejected_count
+            FROM statements s
+            WHERE s.id = ?
+            """,
+            (statement_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return _compute_statement_derived(dict(row))
+
+    def list_statements(
+        self,
+        *,
+        bank_name: str | None = None,
+        reconciliation_status: str | None = None,
+        approval_status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List all statements ordered by period_end DESC, id DESC."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if bank_name:
+            clauses.append("s.bank_name = ?")
+            params.append(bank_name)
+        if reconciliation_status:
+            clauses.append("s.reconciliation_status = ?")
+            params.append(reconciliation_status)
+        if approval_status:
+            clauses.append("s.approval_status = ?")
+            params.append(approval_status)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._conn.execute(
+            f"""
+            SELECT
+                s.*,
+                (SELECT COUNT(*) FROM staging_transactions st WHERE st.statement_id = s.id) AS transaction_count,
+                (SELECT COUNT(*) FROM staging_transactions st WHERE st.statement_id = s.id AND st.review_status = 'REJECTED') AS rejected_count
+            FROM statements s
+            {where_sql}
+            ORDER BY s.period_end DESC, s.id DESC
+            """,
+            params,
+        ).fetchall()
+        return [_compute_statement_derived(dict(r)) for r in rows]
+
+    def get_coverage_matrix(self) -> dict[str, Any]:
+        """Return Bank x Month (YYYY-MM) statement coverage summary."""
+        rows = self._conn.execute(
+            """
+            SELECT
+                COALESCE(bank_name, 'Unknown Bank') AS bank_name,
+                substr(period_end, 1, 7) AS month,
+                id AS statement_id,
+                reconciliation_status,
+                approval_status
+            FROM statements
+            ORDER BY bank_name ASC, month ASC, id DESC
+            """
+        ).fetchall()
+
+        banks: set[str] = set()
+        months: set[str] = set()
+        grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+
+        for row in rows:
+            bank = str(row["bank_name"])
+            month = str(row["month"])
+            banks.add(bank)
+            months.add(month)
+            grouped.setdefault((bank, month), []).append(dict(row))
+
+        cells: list[dict[str, Any]] = []
+        for (bank, month), items in sorted(grouped.items()):
+            latest = items[0]
+            cells.append(
+                {
+                    "bank_name": bank,
+                    "month": month,
+                    "statement_count": len(items),
+                    "latest_statement_id": int(latest["statement_id"]),
+                    "reconciliation_status": str(latest["reconciliation_status"]),
+                    "approval_status": str(latest["approval_status"]),
+                }
+            )
+
+        return {
+            "banks": sorted(banks),
+            "months": sorted(months),
+            "cells": cells,
+        }
+
+    def get_staging_transactions(self, statement_id: int) -> list[dict[str, Any]]:
+        """Fetch staged transactions for a statement ordered by source_row_index."""
+        stmt = self._conn.execute(
+            "SELECT currency_minor_units FROM statements WHERE id = ?", (statement_id,)
+        ).fetchone()
+        minor = int(stmt["currency_minor_units"]) if stmt is not None else 2
+
+        rows = self._conn.execute(
+            """
+            SELECT * FROM staging_transactions
+            WHERE statement_id = ?
+            ORDER BY source_row_index ASC, id ASC
+            """,
+            (statement_id,),
+        ).fetchall()
+
+        return [_decode_transaction_row(row, minor) for row in rows]
+
+    def get_staging_transaction(self, staging_id: int) -> dict[str, Any] | None:
+        """Fetch a single staged transaction by ID."""
+        row = self._conn.execute(
+            """
+            SELECT st.*, s.currency_minor_units
+            FROM staging_transactions st
+            JOIN statements s ON s.id = st.statement_id
+            WHERE st.id = ?
+            """,
+            (staging_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        minor = int(row["currency_minor_units"])
+        record = _decode_transaction_row(row, minor)
+        record.pop("currency_minor_units", None)
+        return record
+
+    def _revalidate_statement_in_tx(self, statement_id: int) -> ValidationReport:
+        """Re-run Stage 5 validation over all non-rejected staged rows inside an open transaction."""
+        stmt_row = self._conn.execute(
+            "SELECT * FROM statements WHERE id = ?", (statement_id,)
+        ).fetchone()
+        if stmt_row is None:
+            raise StatementNotFoundError(f"Statement {statement_id} not found.")
+
+        minor = int(stmt_row["currency_minor_units"])
+        metadata = StatementMetadata(
+            bank_name=stmt_row["bank_name"],
+            account_number_masked=stmt_row["account_number_masked"],
+            statement_type=stmt_row["statement_type"],
+            currency=stmt_row["currency"],
+            currency_minor_units=minor,
+            period_start=stmt_row["period_start"],
+            period_end=stmt_row["period_end"],
+            opening_balance=minor_units_to_decimal(
+                stmt_row["opening_balance_minor"], minor
+            ),
+            closing_balance=minor_units_to_decimal(
+                stmt_row["closing_balance_minor"], minor
+            ),
+            parser_name=stmt_row["parser_name"],
+            page_count=int(stmt_row["page_count"]),
+        )
+
+        staged_rows = self._conn.execute(
+            """
+            SELECT * FROM staging_transactions
+            WHERE statement_id = ?
+            ORDER BY source_row_index ASC, id ASC
+            """,
+            (statement_id,),
+        ).fetchall()
+
+        active_txns: list[NormalizedTransaction] = []
+        for row in staged_rows:
+            if row["review_status"] == "REJECTED":
+                continue
+            active_txns.append(
+                NormalizedTransaction(
+                    transaction_date=row["transaction_date"],
+                    post_date=row["post_date"],
+                    description=row["description"],
+                    reference=row["reference"],
+                    debit=minor_units_to_decimal(row["debit_minor"], minor),
+                    credit=minor_units_to_decimal(row["credit_minor"], minor),
+                    running_balance=(
+                        minor_units_to_decimal(row["running_balance_minor"], minor)
+                        if row["running_balance_minor"] is not None
+                        else None
+                    ),
+                    page_number=int(row["page_number"]),
+                    source_row_index=int(row["source_row_index"]),
+                    raw_text_line=row["raw_text_line"],
+                )
+            )
+
+        report = validate_statement(
+            ParsedStatement(metadata=metadata, transactions=active_txns)
+        )
+
+        self._conn.execute(
+            """
+            UPDATE statements
+            SET total_credits_minor = ?,
+                total_debits_minor = ?,
+                reconciliation_status = ?,
+                validation_errors_json = ?
+            WHERE id = ?
+            """,
+            (
+                decimal_to_minor_units(report.total_credits, minor),
+                decimal_to_minor_units(report.total_debits, minor),
+                report.status,
+                _serialize_issues(report.issues),
+                statement_id,
+            ),
+        )
+
+        row_issues_map: dict[int, list[ValidationIssue]] = {}
+        statement_level_issues: list[ValidationIssue] = []
+        for issue in report.issues:
+            if issue.source_row_index is not None:
+                row_issues_map.setdefault(issue.source_row_index, []).append(issue)
+            else:
+                statement_level_issues.append(issue)
+
+        has_any_row_specific_errors = any(
+            issue.severity == "ERROR"
+            for issues in row_issues_map.values()
+            for issue in issues
+        )
+
+        for row in staged_rows:
+            row_id = int(row["id"])
+            if row["review_status"] == "REJECTED":
+                self._conn.execute(
+                    """
+                    UPDATE staging_transactions
+                    SET reconciliation_status = 'PASSED',
+                        validation_errors_json = '[]'
+                    WHERE id = ?
+                    """,
+                    (row_id,),
+                )
+                continue
+
+            row_idx = int(row["source_row_index"])
+            txn_issues = row_issues_map.get(row_idx, [])
+            if txn_issues:
+                row_status = (
+                    "FLAGGED"
+                    if any(i.severity == "ERROR" for i in txn_issues)
+                    else "PASSED"
+                )
+                row_errors_json = _serialize_issues(txn_issues)
+            elif report.status == "FLAGGED" and not has_any_row_specific_errors:
+                row_status = "FLAGGED"
+                row_errors_json = _serialize_issues(statement_level_issues)
+            else:
+                row_status = "PASSED"
+                row_errors_json = "[]"
+
+            self._conn.execute(
+                """
+                UPDATE staging_transactions
+                SET reconciliation_status = ?,
+                    validation_errors_json = ?
+                WHERE id = ?
+                """,
+                (row_status, row_errors_json, row_id),
+            )
+
+        return report
+
+    def update_staging_transaction(
+        self,
+        staging_id: int,
+        *,
+        transaction_date: Any = _UNSET,
+        post_date: Any = _UNSET,
+        description: Any = _UNSET,
+        reference: Any = _UNSET,
+        debit: Any = _UNSET,
+        credit: Any = _UNSET,
+        review_status: Any = _UNSET,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Edit a staged transaction and atomically re-run Stage 5 statement validation."""
+        existing = self._conn.execute(
+            """
+            SELECT st.*, s.currency_minor_units, s.approval_status
+            FROM staging_transactions st
+            JOIN statements s ON s.id = st.statement_id
+            WHERE st.id = ?
+            """,
+            (staging_id,),
+        ).fetchone()
+        if existing is None:
+            raise StagingTransactionNotFoundError(
+                f"Staging transaction {staging_id} not found."
+            )
+        if existing["approval_status"] == "APPROVED":
+            raise StatementAlreadyApprovedError(
+                f"Statement {existing['statement_id']} is already approved and immutable."
+            )
+
+        statement_id = int(existing["statement_id"])
+        minor = int(existing["currency_minor_units"])
+
+        new_txn_date = (
+            normalize_date(transaction_date)
+            if transaction_date is not _UNSET and transaction_date is not None
+            else str(existing["transaction_date"])
+        )
+        if post_date is _UNSET:
+            new_post_date = existing["post_date"]
+        elif post_date is None or str(post_date).strip() == "":
+            new_post_date = None
+        else:
+            new_post_date = normalize_date(post_date)
+
+        new_description = (
+            str(description).strip()
+            if description is not _UNSET and description is not None
+            else str(existing["description"])
+        )
+        if not new_description:
+            raise ValueError("Transaction description cannot be empty.")
+
+        if reference is _UNSET:
+            new_reference = existing["reference"]
+        elif reference is None or str(reference).strip() == "":
+            new_reference = None
+        else:
+            new_reference = str(reference).strip()
+
+        new_debit_dec = (
+            parse_decimal(debit)
+            if debit is not _UNSET and debit is not None
+            else minor_units_to_decimal(int(existing["debit_minor"]), minor)
+        )
+        new_credit_dec = (
+            parse_decimal(credit)
+            if credit is not _UNSET and credit is not None
+            else minor_units_to_decimal(int(existing["credit_minor"]), minor)
+        )
+        new_signed_dec = new_credit_dec - new_debit_dec
+
+        if review_status is _UNSET or review_status is None:
+            new_review_status = str(existing["review_status"])
+        else:
+            if review_status not in ("PENDING", "REJECTED"):
+                raise ValueError(
+                    "review_status can only be set to 'PENDING' or 'REJECTED' during staging review."
+                )
+            new_review_status = str(review_status)
+
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE staging_transactions
+                SET transaction_date = ?,
+                    post_date = ?,
+                    description = ?,
+                    reference = ?,
+                    debit_minor = ?,
+                    credit_minor = ?,
+                    signed_amount_minor = ?,
+                    review_status = ?
+                WHERE id = ?
+                """,
+                (
+                    new_txn_date,
+                    new_post_date,
+                    new_description,
+                    new_reference,
+                    decimal_to_minor_units(new_debit_dec, minor),
+                    decimal_to_minor_units(new_credit_dec, minor),
+                    decimal_to_minor_units(new_signed_dec, minor),
+                    new_review_status,
+                    staging_id,
+                ),
+            )
+            self._revalidate_statement_in_tx(statement_id)
+
+        updated_stmt = self.get_statement(statement_id)
+        updated_txn = self.get_staging_transaction(staging_id)
+        assert updated_stmt is not None and updated_txn is not None
+        return updated_stmt, updated_txn
+
+    def approve_statement(
+        self,
+        statement_id: int,
+        *,
+        override_flagged: bool = False,
+        approval_note: str | None = None,
+    ) -> dict[str, Any]:
+        """Explicit Staging Gate: atomically commit non-rejected staged rows to `transactions`."""
+        stmt = self.get_statement(statement_id)
+        if stmt is None:
+            raise StatementNotFoundError(f"Statement {statement_id} not found.")
+        if stmt["approval_status"] == "APPROVED":
+            raise StatementAlreadyApprovedError(
+                f"Statement {statement_id} has already been approved."
+            )
+
+        cleaned_note = approval_note.strip() if approval_note else None
+        if stmt["reconciliation_status"] == "FLAGGED":
+            if not override_flagged or not cleaned_note:
+                raise FlaggedApprovalRequiresOverrideError(
+                    "Flagged statements require override_flagged=True and a non-empty approval_note."
+                )
+
+        approved_at = datetime.now(timezone.utc).isoformat()
+
+        with self._conn:
+            staged_rows = self._conn.execute(
+                """
+                SELECT * FROM staging_transactions
+                WHERE statement_id = ?
+                ORDER BY source_row_index ASC, id ASC
+                """,
+                (statement_id,),
+            ).fetchall()
+
+            active_rows = [r for r in staged_rows if r["review_status"] != "REJECTED"]
+            rejected_count = len(staged_rows) - len(active_rows)
+
+            self._conn.executemany(
+                """
+                INSERT INTO transactions (
+                    staging_transaction_id,
+                    statement_id,
+                    transaction_date,
+                    post_date,
+                    description,
+                    reference,
+                    debit_minor,
+                    credit_minor,
+                    signed_amount_minor,
+                    running_balance_minor,
+                    page_number,
+                    source_row_index,
+                    raw_text_line,
+                    approved_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        int(r["id"]),
+                        statement_id,
+                        r["transaction_date"],
+                        r["post_date"],
+                        r["description"],
+                        r["reference"],
+                        int(r["debit_minor"]),
+                        int(r["credit_minor"]),
+                        int(r["signed_amount_minor"]),
+                        r["running_balance_minor"],
+                        int(r["page_number"]),
+                        int(r["source_row_index"]),
+                        r["raw_text_line"],
+                        approved_at,
+                    )
+                    for r in active_rows
+                ],
+            )
+
+            self._conn.execute(
+                """
+                UPDATE staging_transactions
+                SET review_status = 'APPROVED'
+                WHERE statement_id = ? AND review_status != 'REJECTED'
+                """,
+                (statement_id,),
+            )
+
+            self._conn.execute(
+                """
+                UPDATE statements
+                SET approval_status = 'APPROVED',
+                    approved_at = ?,
+                    approval_note = ?
+                WHERE id = ?
+                """,
+                (approved_at, cleaned_note, statement_id),
+            )
+
+        updated_stmt = self.get_statement(statement_id)
+        assert updated_stmt is not None
+        return {
+            "statement": updated_stmt,
+            "committed_count": len(active_rows),
+            "rejected_count": rejected_count,
+        }
+
+    def delete_unapproved_statement(self, statement_id: int) -> None:
+        """Delete a non-approved staged statement and cascade-delete its staging rows."""
+        stmt = self.get_statement(statement_id)
+        if stmt is None:
+            raise StatementNotFoundError(f"Statement {statement_id} not found.")
+        if stmt["approval_status"] == "APPROVED":
+            raise StatementAlreadyApprovedError(
+                f"Statement {statement_id} is already approved and cannot be deleted."
+            )
+        with self._conn:
+            self._conn.execute("DELETE FROM statements WHERE id = ?", (statement_id,))
+
+    def list_approved_transactions(
+        self,
+        *,
+        statement_id: int | None = None,
+        bank_name: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        search: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Query the approved `transactions` ledger with exact Decimal summary totals."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if statement_id is not None:
+            clauses.append("t.statement_id = ?")
+            params.append(statement_id)
+        if bank_name:
+            clauses.append("s.bank_name = ?")
+            params.append(bank_name)
+        if date_from:
+            clauses.append("t.transaction_date >= ?")
+            params.append(normalize_date(date_from))
+        if date_to:
+            clauses.append("t.transaction_date <= ?")
+            params.append(normalize_date(date_to))
+        if search and search.strip():
+            clauses.append(
+                "(LOWER(t.description) LIKE ? OR LOWER(COALESCE(t.reference, '')) LIKE ?)"
+            )
+            like = f"%{search.strip().lower()}%"
+            params.extend([like, like])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        # Compute exact Decimal totals across all matching rows (preserving currency minor units).
+        agg_rows = self._conn.execute(
+            f"""
+            SELECT
+                s.currency_minor_units,
+                COUNT(*) AS cnt,
+                COALESCE(SUM(t.debit_minor), 0) AS sum_debit,
+                COALESCE(SUM(t.credit_minor), 0) AS sum_credit,
+                COALESCE(SUM(t.signed_amount_minor), 0) AS sum_signed
+            FROM transactions t
+            JOIN statements s ON s.id = t.statement_id
+            {where_sql}
+            GROUP BY s.currency_minor_units
+            """,
+            params,
+        ).fetchall()
+
+        total_count = 0
+        total_debits = Decimal("0.00")
+        total_credits = Decimal("0.00")
+        net_amount = Decimal("0.00")
+        for r in agg_rows:
+            minor = int(r["currency_minor_units"])
+            total_count += int(r["cnt"])
+            total_debits += minor_units_to_decimal(int(r["sum_debit"]), minor)
+            total_credits += minor_units_to_decimal(int(r["sum_credit"]), minor)
+            net_amount += minor_units_to_decimal(int(r["sum_signed"]), minor)
+
+        rows = self._conn.execute(
+            f"""
+            SELECT
+                t.*,
+                s.bank_name,
+                s.account_number_masked,
+                s.currency,
+                s.currency_minor_units,
+                s.statement_type
+            FROM transactions t
+            JOIN statements s ON s.id = t.statement_id
+            {where_sql}
+            ORDER BY t.transaction_date DESC, t.id DESC
+            LIMIT ? OFFSET ?
+            """,
+            [*params, limit, offset],
+        ).fetchall()
+
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            minor = int(row["currency_minor_units"])
+            item = _decode_transaction_row(row, minor)
+            items.append(item)
+
+        return {
+            "items": items,
+            "total_count": total_count,
+            "total_debits": total_debits,
+            "total_credits": total_credits,
+            "net_amount": net_amount,
+        }
+
+    def count_approved_transactions(self) -> int:
+        """Return row count in the approved `transactions` ledger."""
+        row = self._conn.execute("SELECT COUNT(*) AS cnt FROM transactions").fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def get_column_types(self, table_name: str) -> dict[str, str]:
+        """Inspect declared SQLite column types for schema verification."""
+        if table_name not in {"statements", "staging_transactions", "transactions"}:
+            raise ValueError(f"Unknown table name: {table_name!r}")
+        rows = self._conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        return {str(row["name"]): str(row["type"]).upper() for row in rows}

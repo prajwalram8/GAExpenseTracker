@@ -1,0 +1,48 @@
+# Python environments, build artifacts, and caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# Local SQLite database files (never commit personal financial data)
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Generated synthetic test PDFs (recreated automatically by tests/generate_fixtures.py)
+tests/fixtures/*.pdf
+
+# Frontend dependencies and production bundle
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.local
+
+# Environment / secrets
+.env
+.env.*
+
+# OS & VM home-directory files (outside project scope)
+.DS_Store
+Thumbs.db
+/.android/
+/.bash_logout
+/.bashrc
+/.cache/
+/.gemini/
+/.gitconfig
+/.gradle/
+/.local/
+/.npm/
+/.profile
+/GEMINI.md
+/upload/
