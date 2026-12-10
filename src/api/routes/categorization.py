@@ -17,6 +17,8 @@ from api.schemas import (
     ReapplyRulesResponseDTO,
     RuleCreateDTO,
     RulePatchDTO,
+    RulePreviewRequestDTO,
+    RulePreviewResponseDTO,
     TransactionCategoryOverrideDTO,
 )
 from parser.db import ExpenseTrackerDB, _UNSET
@@ -146,6 +148,32 @@ def delete_rule(
     except RuleNotFoundError as exc:
         return _err(status.HTTP_404_NOT_FOUND, "RULE_NOT_FOUND", str(exc))
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/rules/preview", response_model=RulePreviewResponseDTO)
+def preview_rule(
+    payload: RulePreviewRequestDTO,
+    db: ExpenseTrackerDB = Depends(get_db),
+) -> RulePreviewResponseDTO | JSONResponse:
+    """Dry-run a candidate rule against approved transactions without mutating the database."""
+    try:
+        result = db.preview_rule(
+            priority=payload.priority,
+            match_field=payload.match_field,
+            match_type=payload.match_type,
+            pattern=payload.pattern,
+            direction=payload.direction,
+            bank_filter=payload.bank_filter,
+            category_id=payload.category_id,
+            entry_kind=payload.entry_kind,
+            merchant_normalized=payload.merchant_normalized,
+            exclude_rule_id=payload.exclude_rule_id,
+        )
+    except CategoryNotFoundError as exc:
+        return _err(status.HTTP_404_NOT_FOUND, "CATEGORY_NOT_FOUND", str(exc))
+    except ValueError as exc:
+        return _err(status.HTTP_422_UNPROCESSABLE_CONTENT, "INVALID_RULE", str(exc))
+    return RulePreviewResponseDTO(**result)
 
 
 @router.post("/rules/reapply", response_model=ReapplyRulesResponseDTO)

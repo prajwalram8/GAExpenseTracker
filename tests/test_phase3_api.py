@@ -137,6 +137,48 @@ def test_full_phase3_insights_dashboard_reapply_override_and_csv_export(
     # Add a rule for the uncategorized "BOTTOM PAGE TEST CHARGE" row and reapply
     cats = phase3_client.get("/api/categories").json()
     shopping_id = next(c["id"] for c in cats if c["slug"] == "shopping_retail")
+    # Verify rule dry-run preview before saving
+    prev_resp = phase3_client.post(
+        "/api/rules/preview",
+        json={
+            "priority": 30,
+            "match_type": "contains",
+            "pattern": "BOTTOM PAGE TEST CHARGE",
+            "category_id": shopping_id,
+            "entry_kind": "EXPENSE",
+        },
+    )
+    assert prev_resp.status_code == 200
+    prev_data = prev_resp.json()
+    assert prev_data["match_count"] == 1
+    assert prev_data["would_change_count"] == 1
+    assert prev_data["protected_manual_count"] == 0
+    assert len(prev_data["samples"]) == 1
+
+    # Invalid regex in preview returns 422
+    bad_prev = phase3_client.post(
+        "/api/rules/preview",
+        json={
+            "priority": 30,
+            "match_type": "regex",
+            "pattern": "(unclosed",
+            "category_id": shopping_id,
+            "entry_kind": "EXPENSE",
+        },
+    )
+    assert bad_prev.status_code == 422
+
+    # Continuous coverage months (2026-01 through 2026-05 includes missing 2026-02 and 2026-04)
+    cov = phase3_client.get("/api/statements/coverage").json()
+    assert "2026-02" in cov["months"]
+    assert "2026-04" in cov["months"]
+
+    # Comparison KPIs present on Insights dashboard
+    dash_cmp = phase3_client.get("/api/insights/dashboard").json()["comparisons"]
+    assert dash_cmp["latest_month"] is not None
+    assert dash_cmp["three_month_avg_spend"] is not None
+    assert dash_cmp["months_in_average"] >= 2
+
     phase3_client.post(
         "/api/rules",
         json={
@@ -155,6 +197,8 @@ def test_full_phase3_insights_dashboard_reapply_override_and_csv_export(
 
     # Verify manual override via PATCH /api/ledger/transactions/{id}/category
     ledger = phase3_client.get("/api/ledger/transactions").json()
+    assert ledger["real_spend"] == "2125.25"
+    assert ledger["card_payments"] == "2300.00"
     first_tx_id = ledger["items"][0]["id"]
     travel_id = next(c["id"] for c in cats if c["slug"] == "travel_airlines")
     ov = phase3_client.patch(

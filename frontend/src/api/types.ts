@@ -187,6 +187,9 @@ export interface LedgerListResponse {
   total_debits: string;
   total_credits: string;
   net_amount: string;
+  real_spend: string;
+  card_payments: string;
+  refunds_credits: string;
 }
 
 export interface CategoryItem {
@@ -233,6 +236,41 @@ export interface RuleCreatePayload {
   is_active?: boolean;
 }
 
+export interface RulePreviewPayload {
+  priority: number;
+  match_field: MatchField;
+  match_type: MatchType;
+  pattern: string;
+  direction: RuleDirection;
+  bank_filter?: string | null;
+  category_id: number;
+  entry_kind: EntryKind;
+  merchant_normalized?: string | null;
+  exclude_rule_id?: number | null;
+}
+
+export interface RulePreviewSample {
+  transaction_id: number;
+  transaction_date: string;
+  bank_name: string | null;
+  description: string;
+  amount: string;
+  currency: string;
+  current_category_name: string;
+  proposed_category_name: string;
+  would_change: boolean;
+  is_manual_override: boolean;
+  shadowed_by_higher_priority: boolean;
+}
+
+export interface RulePreviewResponse {
+  match_count: number;
+  would_change_count: number;
+  protected_manual_count: number;
+  shadowed_count: number;
+  samples: RulePreviewSample[];
+}
+
 export interface ReapplyRulesResponse {
   evaluated_count: number;
   updated_count: number;
@@ -250,6 +288,32 @@ export interface InsightsKpis {
   transaction_count: number;
   spend_transaction_count: number;
   uncategorized_count: number;
+}
+
+export interface TopMover {
+  category_id: number | null;
+  category_name: string;
+  category_color: string;
+  current_month: string;
+  previous_month: string;
+  current_spend: string;
+  previous_spend: string;
+  delta_amount: string;
+  delta_pct: string | null;
+}
+
+export interface InsightsComparisons {
+  latest_month: string | null;
+  latest_month_spend: string;
+  previous_month: string | null;
+  previous_month_spend: string | null;
+  mom_delta_amount: string | null;
+  mom_delta_pct: string | null;
+  three_month_avg_spend: string | null;
+  vs_three_month_avg_amount: string | null;
+  vs_three_month_avg_pct: string | null;
+  months_in_average: number;
+  top_mover: TopMover | null;
 }
 
 export interface MonthlyTrendPoint {
@@ -320,6 +384,7 @@ export interface SpendOutlierItem {
 
 export interface DashboardInsights {
   kpis: InsightsKpis;
+  comparisons: InsightsComparisons;
   available_currencies: string[];
   available_banks: string[];
   monthly_trend: MonthlyTrendPoint[];

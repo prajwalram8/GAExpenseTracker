@@ -370,6 +370,9 @@ class LedgerListResponseDTO(BaseModel):
     total_debits: str
     total_credits: str
     net_amount: str
+    real_spend: str = "0.00"
+    card_payments: str = "0.00"
+    refunds_credits: str = "0.00"
 
 
 # --- Phase 3: Categories, Rules & Consumer Insights DTOs ---
@@ -457,7 +460,7 @@ class RuleCreateDTO(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1, max_length=100)
-    priority: int = Field(default=50, ge=1, le=9999)
+    priority: int = Field(default=50, ge=0, le=9999)
     match_field: MatchField = "description"
     match_type: MatchType = "contains"
     pattern: str = Field(min_length=1, max_length=300)
@@ -473,7 +476,7 @@ class RulePatchDTO(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, min_length=1, max_length=100)
-    priority: int | None = Field(default=None, ge=1, le=9999)
+    priority: int | None = Field(default=None, ge=0, le=9999)
     match_field: MatchField | None = None
     match_type: MatchType | None = None
     pattern: str | None = Field(default=None, min_length=1, max_length=300)
@@ -483,6 +486,47 @@ class RulePatchDTO(BaseModel):
     entry_kind: EntryKind | None = None
     merchant_normalized: str | None = None
     is_active: bool | None = None
+
+
+class RulePreviewRequestDTO(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    priority: int = Field(default=50, ge=0, le=9999)
+    match_field: MatchField = "description"
+    match_type: MatchType = "contains"
+    pattern: str = Field(min_length=1, max_length=300)
+    direction: RuleDirection = "any"
+    bank_filter: str | None = None
+    category_id: int = Field(ge=1)
+    entry_kind: EntryKind = "EXPENSE"
+    merchant_normalized: str | None = None
+    exclude_rule_id: int | None = Field(default=None, ge=1)
+
+
+class RulePreviewSampleDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    transaction_id: int
+    transaction_date: str
+    bank_name: str | None
+    description: str
+    amount: str
+    currency: str
+    current_category_name: str
+    proposed_category_name: str
+    would_change: bool
+    is_manual_override: bool
+    shadowed_by_higher_priority: bool
+
+
+class RulePreviewResponseDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    match_count: int
+    would_change_count: int
+    protected_manual_count: int
+    shadowed_count: int
+    samples: list[RulePreviewSampleDTO]
 
 
 class ReapplyRulesResponseDTO(BaseModel):
@@ -515,6 +559,36 @@ class InsightsKpisDTO(BaseModel):
     transaction_count: int
     spend_transaction_count: int
     uncategorized_count: int
+
+
+class TopMoverDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    category_id: int | None
+    category_name: str
+    category_color: str
+    current_month: str
+    previous_month: str
+    current_spend: str
+    previous_spend: str
+    delta_amount: str
+    delta_pct: str | None
+
+
+class InsightsComparisonsDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    latest_month: str | None
+    latest_month_spend: str
+    previous_month: str | None
+    previous_month_spend: str | None
+    mom_delta_amount: str | None
+    mom_delta_pct: str | None
+    three_month_avg_spend: str | None
+    vs_three_month_avg_amount: str | None
+    vs_three_month_avg_pct: str | None
+    months_in_average: int
+    top_mover: TopMoverDTO | None
 
 
 class MonthlyTrendPointDTO(BaseModel):
@@ -599,6 +673,7 @@ class DashboardInsightsDTO(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     kpis: InsightsKpisDTO
+    comparisons: InsightsComparisonsDTO
     available_currencies: list[str]
     available_banks: list[str]
     monthly_trend: list[MonthlyTrendPointDTO]

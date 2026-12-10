@@ -11,7 +11,11 @@ from pathlib import Path
 from typing import Any
 
 from categorizer.defaults import DEFAULT_CATEGORIES, DEFAULT_RULES, ENTRY_KINDS
-from categorizer.engine import classify_transaction, validate_rule_pattern
+from categorizer.engine import (
+    classify_transaction,
+    rule_matches_transaction,
+    validate_rule_pattern,
+)
 from parser.exceptions import (
     CategoryAlreadyExistsError,
     CategoryNotFoundError,
@@ -599,9 +603,22 @@ class ExpenseTrackerDB:
                 }
             )
 
+        ordered_months: list[str] = []
+        if months:
+            min_m = min(months)
+            max_m = max(months)
+            cur_y, cur_mo = int(min_m[:4]), int(min_m[5:7])
+            end_y, end_mo = int(max_m[:4]), int(max_m[5:7])
+            while (cur_y, cur_mo) <= (end_y, end_mo):
+                ordered_months.append(f"{cur_y:04d}-{cur_mo:02d}")
+                cur_mo += 1
+                if cur_mo > 12:
+                    cur_mo = 1
+                    cur_y += 1
+
         return {
             "banks": sorted(banks),
-            "months": sorted(months),
+            "months": ordered_months,
             "cells": cells,
         }
 
@@ -1355,6 +1372,167 @@ class ExpenseTrackerDB:
             "skipped_manual_count": skipped_manual,
         }
 
+    def preview_rule(
+        self,
+        *,
+        priority: int,
+        match_field: str,
+        match_type: str,
+        pattern: str,
+        direction: str,
+        bank_filter: str | None,
+        category_id: int,
+        entry_kind: str,
+        merchant_normalized: str | None = None,
+        exclude_rule_id: int | None = None,
+        sample_limit: int = 8,
+    ) -> dict[str, Any]:
+        """Dry-run a candidate rule against approved transactions without mutating the database."""
+        validate_rule_pattern(match_type, pattern)
+        if entry_kind not in ENTRY_KINDS:
+            raise ValueError(f"Unsupported entry_kind: {entry_kind!r}")
+        cat = self._conn.execute(
+            "SELECT id, name FROM categories WHERE id = ?", (category_id,)
+        ).fetchone()
+        if cat is None:
+            raise CategoryNotFoundError(f"Category {category_id} not found.")
+
+        candidate_id = -1
+        candidate_rule: dict[str, Any] = {
+            "id": candidate_id,
+            "priority": int(priority),
+            "match_field": match_field,
+            "match_type": match_type,
+            "pattern": pattern.strip(),
+            "direction": direction,
+            "bank_filter": bank_filter.strip() if bank_filter and bank_filter.strip() else None,
+            "category_id": category_id,
+            "entry_kind": entry_kind,
+            "merchant_normalized": (
+                merchant_normalized.strip()
+                if merchant_normalized and merchant_normalized.strip()
+                else None
+            ),
+            "is_active": 1,
+        }
+
+        existing_rules = [
+            r
+            for r in self.list_rules(active_only=True)
+            if exclude_rule_id is None or int(r["id"]) != int(exclude_rule_id)
+        ]
+        # Place candidate rule in effective priority order (new rules tie-break after lower existing IDs).
+        simulated_rules = sorted(
+            [*existing_rules, candidate_rule],
+            key=lambda r: (
+                int(r["priority"]),
+                10**9 if int(r["id"]) == candidate_id else int(r["id"]),
+            ),
+        )
+        uncat_id, income_id = self._get_fallback_category_ids()
+
+        rows = self._conn.execute(
+            """
+            SELECT
+                t.id,
+                t.transaction_date,
+                t.description,
+                t.reference,
+                t.debit_minor,
+                t.credit_minor,
+                t.category_id,
+                t.entry_kind,
+                t.is_manual_override,
+                s.bank_name,
+                s.statement_type,
+                s.currency,
+                s.currency_minor_units,
+                COALESCE(c.name, 'Uncategorized') AS current_category_name
+            FROM transactions t
+            JOIN statements s ON s.id = t.statement_id
+            LEFT JOIN categories c ON c.id = t.category_id
+            ORDER BY t.transaction_date DESC, t.id DESC
+            """
+        ).fetchall()
+
+        match_count = 0
+        would_change_count = 0
+        protected_manual_count = 0
+        shadowed_count = 0
+        samples: list[dict[str, Any]] = []
+
+        for r in rows:
+            matched = rule_matches_transaction(
+                candidate_rule,
+                description=str(r["description"]),
+                bank_name=r["bank_name"],
+                reference=r["reference"],
+                debit_minor=int(r["debit_minor"]),
+                credit_minor=int(r["credit_minor"]),
+            )
+            if not matched:
+                continue
+
+            match_count += 1
+            is_manual = int(r["is_manual_override"]) == 1
+            would_change = False
+            shadowed = False
+
+            if is_manual:
+                protected_manual_count += 1
+            else:
+                sim = classify_transaction(
+                    description=str(r["description"]),
+                    bank_name=r["bank_name"],
+                    reference=r["reference"],
+                    statement_type=str(r["statement_type"]),
+                    debit_minor=int(r["debit_minor"]),
+                    credit_minor=int(r["credit_minor"]),
+                    rules=simulated_rules,
+                    uncategorized_category_id=uncat_id,
+                    income_category_id=income_id,
+                )
+                if sim.matched_rule_id != candidate_id:
+                    shadowed = True
+                    shadowed_count += 1
+                elif (
+                    r["category_id"] != category_id
+                    or str(r["entry_kind"]) != entry_kind
+                ):
+                    would_change = True
+                    would_change_count += 1
+
+            if len(samples) < sample_limit:
+                minor = int(r["currency_minor_units"])
+                amt_minor = (
+                    int(r["debit_minor"])
+                    if int(r["debit_minor"]) > 0
+                    else int(r["credit_minor"])
+                )
+                samples.append(
+                    {
+                        "transaction_id": int(r["id"]),
+                        "transaction_date": str(r["transaction_date"]),
+                        "bank_name": r["bank_name"],
+                        "description": str(r["description"]),
+                        "amount": format(minor_units_to_decimal(amt_minor, minor), "f"),
+                        "currency": str(r["currency"]),
+                        "current_category_name": str(r["current_category_name"]),
+                        "proposed_category_name": str(cat["name"]),
+                        "would_change": would_change,
+                        "is_manual_override": is_manual,
+                        "shadowed_by_higher_priority": shadowed,
+                    }
+                )
+
+        return {
+            "match_count": match_count,
+            "would_change_count": would_change_count,
+            "protected_manual_count": protected_manual_count,
+            "shadowed_count": shadowed_count,
+            "samples": samples,
+        }
+
     def get_approved_transaction(self, tx_id: int) -> dict[str, Any] | None:
         row = self._conn.execute(
             """
@@ -1518,7 +1696,11 @@ class ExpenseTrackerDB:
                 COUNT(*) AS cnt,
                 COALESCE(SUM(t.debit_minor), 0) AS sum_debit,
                 COALESCE(SUM(t.credit_minor), 0) AS sum_credit,
-                COALESCE(SUM(t.signed_amount_minor), 0) AS sum_signed
+                COALESCE(SUM(t.signed_amount_minor), 0) AS sum_signed,
+                COALESCE(SUM(CASE WHEN t.entry_kind IN ('EXPENSE', 'FEE_INTEREST') THEN t.debit_minor ELSE 0 END), 0) AS sum_gross_spend,
+                COALESCE(SUM(CASE WHEN t.entry_kind = 'REFUND' THEN t.credit_minor ELSE 0 END), 0) AS sum_refunds,
+                COALESCE(SUM(CASE WHEN t.entry_kind = 'CARD_PAYMENT' THEN t.credit_minor ELSE 0 END), 0) AS sum_card_payments,
+                COALESCE(SUM(CASE WHEN t.entry_kind IN ('REFUND', 'CASHBACK', 'INCOME') THEN t.credit_minor ELSE 0 END), 0) AS sum_refunds_credits
             FROM transactions t
             JOIN statements s ON s.id = t.statement_id
             LEFT JOIN categories c ON c.id = t.category_id
@@ -1532,12 +1714,22 @@ class ExpenseTrackerDB:
         total_debits = Decimal("0.00")
         total_credits = Decimal("0.00")
         net_amount = Decimal("0.00")
+        real_spend = Decimal("0.00")
+        card_payments = Decimal("0.00")
+        refunds_credits = Decimal("0.00")
         for r in agg_rows:
             minor = int(r["currency_minor_units"])
             total_count += int(r["cnt"])
             total_debits += minor_units_to_decimal(int(r["sum_debit"]), minor)
             total_credits += minor_units_to_decimal(int(r["sum_credit"]), minor)
             net_amount += minor_units_to_decimal(int(r["sum_signed"]), minor)
+            real_spend += minor_units_to_decimal(
+                int(r["sum_gross_spend"]) - int(r["sum_refunds"]), minor
+            )
+            card_payments += minor_units_to_decimal(int(r["sum_card_payments"]), minor)
+            refunds_credits += minor_units_to_decimal(
+                int(r["sum_refunds_credits"]), minor
+            )
 
         rows = self._conn.execute(
             f"""
@@ -1573,6 +1765,9 @@ class ExpenseTrackerDB:
             "total_debits": total_debits,
             "total_credits": total_credits,
             "net_amount": net_amount,
+            "real_spend": real_spend,
+            "card_payments": card_payments,
+            "refunds_credits": refunds_credits,
         }
 
     def count_approved_transactions(self) -> int:

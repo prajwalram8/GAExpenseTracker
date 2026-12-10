@@ -79,6 +79,40 @@ def _field_matches(match_type: str, pattern: str, target_value: str) -> bool:
     return False
 
 
+def rule_matches_transaction(
+    rule: dict[str, Any],
+    *,
+    description: str,
+    bank_name: str | None,
+    reference: str | None,
+    debit_minor: int,
+    credit_minor: int,
+) -> bool:
+    """Return True when a single rule's direction, bank filter, and field pattern match."""
+    txn_direction = "credit" if (credit_minor > 0 and debit_minor == 0) else "debit"
+
+    rule_dir = str(rule.get("direction", "any"))
+    if rule_dir != "any" and rule_dir != txn_direction:
+        return False
+
+    bank_filter = rule.get("bank_filter")
+    if bank_filter:
+        if not bank_name or bank_filter.strip().lower() != bank_name.strip().lower():
+            return False
+
+    match_field = str(rule.get("match_field", "description"))
+    if match_field == "description":
+        target = description or ""
+    elif match_field == "bank_name":
+        target = bank_name or ""
+    elif match_field == "reference":
+        target = reference or ""
+    else:
+        return False
+
+    return _field_matches(str(rule.get("match_type", "contains")), str(rule.get("pattern", "")), target)
+
+
 def classify_transaction(
     *,
     description: str,
@@ -98,26 +132,14 @@ def classify_transaction(
         if not rule.get("is_active", 1):
             continue
 
-        rule_dir = str(rule.get("direction", "any"))
-        if rule_dir != "any" and rule_dir != txn_direction:
-            continue
-
-        bank_filter = rule.get("bank_filter")
-        if bank_filter:
-            if not bank_name or bank_filter.strip().lower() != bank_name.strip().lower():
-                continue
-
-        match_field = str(rule.get("match_field", "description"))
-        if match_field == "description":
-            target = description or ""
-        elif match_field == "bank_name":
-            target = bank_name or ""
-        elif match_field == "reference":
-            target = reference or ""
-        else:
-            continue
-
-        if _field_matches(str(rule["match_type"]), str(rule["pattern"]), target):
+        if rule_matches_transaction(
+            rule,
+            description=description,
+            bank_name=bank_name,
+            reference=reference,
+            debit_minor=debit_minor,
+            credit_minor=credit_minor,
+        ):
             merchant = (
                 str(rule["merchant_normalized"]).strip()
                 if rule.get("merchant_normalized")

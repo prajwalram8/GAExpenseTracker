@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import {
   approveStatement,
   deleteStatement,
@@ -10,6 +10,13 @@ import type {
   StatementDetail,
   StatementSummary,
 } from '../api/types';
+import {
+  formatMoney,
+  formatTimestamp,
+  formatValidationCode,
+  getErrorMessage,
+  isZeroAmount,
+} from '../utils/format';
 
 type SidebarFilter = 'PENDING' | 'FLAGGED' | 'APPROVED' | 'ALL';
 
@@ -27,6 +34,7 @@ interface StagingReviewViewProps {
   selectedStatementId: number | null;
   onSelectStatement: (id: number | null) => void;
   onDataChanged: () => void;
+  onOpenLedger?: () => void;
 }
 
 export function StagingReviewView({
@@ -34,6 +42,7 @@ export function StagingReviewView({
   selectedStatementId,
   onSelectStatement,
   onDataChanged,
+  onOpenLedger,
 }: StagingReviewViewProps) {
   const [filter, setFilter] = useState<SidebarFilter>('ALL');
   const [detail, setDetail] = useState<StatementDetail | null>(null);
@@ -42,7 +51,8 @@ export function StagingReviewView({
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const [expandedRowId, setExpandedRowId] = useState<number | null>(null);
-  const [highlightedRowIdx, setHighlightedRowIdx] = useState<number | null>(null);
+  const [expandedDescIds, setExpandedDescIds] = useState<Record<number, boolean>>({});
+  const [highlightedRowKey, setHighlightedRowKey] = useState<string | null>(null);
   const [editingRowId, setEditingRowId] = useState<number | null>(null);
   const [draft, setDraft] = useState<EditDraft | null>(null);
   const [savingRowId, setSavingRowId] = useState<number | null>(null);
@@ -51,6 +61,19 @@ export function StagingReviewView({
   const [approvalNote, setApprovalNote] = useState('');
   const [approving, setApproving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
+  // Client-side cache eliminates jarring unmount flashes when switching statements.
+  const detailCacheRef = useRef<Map<number, StatementDetail>>(new Map());
+
+  const counts = {
+    ALL: statements.length,
+    PENDING: statements.filter((s) => s.approval_status === 'PENDING').length,
+    FLAGGED: statements.filter(
+      (s) => s.reconciliation_status === 'FLAGGED' && s.approval_status !== 'APPROVED',
+    ).length,
+    APPROVED: statements.filter((s) => s.approval_status === 'APPROVED').length,
+  };
 
   const filteredStatements = statements.filter((s) => {
     if (filter === 'PENDING') return s.approval_status === 'PENDING';
@@ -61,43 +84,56 @@ export function StagingReviewView({
   });
 
   useEffect(() => {
+    if (deleting) return;
     if (selectedStatementId === null && filteredStatements.length > 0) {
       onSelectStatement(filteredStatements[0].id);
+    } else if (
+      selectedStatementId !== null &&
+      statements.length > 0 &&
+      !statements.some((s) => s.id === selectedStatementId)
+    ) {
+      onSelectStatement(filteredStatements[0]?.id ?? null);
     }
-  }, [selectedStatementId, filteredStatements, onSelectStatement]);
+  }, [selectedStatementId, filteredStatements, statements, deleting, onSelectStatement]);
 
   useEffect(() => {
     if (selectedStatementId === null) {
       setDetail(null);
+      setLoadingDetail(false);
       return;
     }
-    let cancelled = false;
+
+    const controller = new AbortController();
+    const cached = detailCacheRef.current.get(selectedStatementId) ?? null;
+    if (cached) {
+      setDetail(cached);
+    }
     setLoadingDetail(true);
     setErrorMsg(null);
     setSuccessMsg(null);
     setEditingRowId(null);
     setDraft(null);
     setExpandedRowId(null);
-    setHighlightedRowIdx(null);
+    setHighlightedRowKey(null);
     setOverrideFlagged(false);
     setApprovalNote('');
     setConfirmDelete(false);
 
-    getStatementDetail(selectedStatementId)
+    getStatementDetail(selectedStatementId, controller.signal)
       .then((res) => {
-        if (!cancelled) setDetail(res);
+        detailCacheRef.current.set(selectedStatementId, res);
+        setDetail(res);
       })
       .catch((err) => {
-        if (!cancelled) {
-          setErrorMsg(err instanceof Error ? err.message : 'Failed to load statement.');
-        }
+        if (controller.signal.aborted) return;
+        setErrorMsg(getErrorMessage(err, 'Failed to load statement.'));
       })
       .finally(() => {
-        if (!cancelled) setLoadingDetail(false);
+        if (!controller.signal.aborted) setLoadingDetail(false);
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [selectedStatementId]);
 
@@ -115,6 +151,11 @@ export function StagingReviewView({
     setSuccessMsg(null);
   }
 
+  function cancelEdit() {
+    setEditingRowId(null);
+    setDraft(null);
+  }
+
   async function saveEdit(txnId: number) {
     if (!draft || !detail) return;
     setSavingRowId(txnId);
@@ -128,14 +169,14 @@ export function StagingReviewView({
         debit: draft.debit.trim(),
         credit: draft.credit.trim(),
       });
-      // Re-fetch full statement detail so every row's updated validation status is in sync.
       const refreshed = await getStatementDetail(updated.statement.id);
+      detailCacheRef.current.set(updated.statement.id, refreshed);
       setDetail(refreshed);
       setEditingRowId(null);
       setDraft(null);
       onDataChanged();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to save transaction edit.');
+      setErrorMsg(getErrorMessage(err, 'Failed to save transaction edit.'));
     } finally {
       setSavingRowId(null);
     }
@@ -151,10 +192,11 @@ export function StagingReviewView({
         review_status: nextStatus,
       });
       const refreshed = await getStatementDetail(updated.statement.id);
+      detailCacheRef.current.set(updated.statement.id, refreshed);
       setDetail(refreshed);
       onDataChanged();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to update row status.');
+      setErrorMsg(getErrorMessage(err, 'Failed to update row status.'));
     } finally {
       setSavingRowId(null);
     }
@@ -164,78 +206,134 @@ export function StagingReviewView({
     if (!detail) return;
     setApproving(true);
     setErrorMsg(null);
+    setSuccessMsg(null);
     try {
       const res = await approveStatement(detail.statement.id, {
         override_flagged: overrideFlagged,
         approval_note: approvalNote.trim() || undefined,
       });
       const refreshed = await getStatementDetail(detail.statement.id);
+      detailCacheRef.current.set(detail.statement.id, refreshed);
       setDetail(refreshed);
       setSuccessMsg(
-        `Committed ${res.committed_count} transactions to the approved ledger` +
-          (res.rejected_count > 0 ? ` (${res.rejected_count} rejected excluded).` : '.'),
+        `Committed ${res.committed_count} verified transaction${res.committed_count === 1 ? '' : 's'} to your Approved Ledger.`,
       );
       onDataChanged();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Approval failed.');
+      setErrorMsg(getErrorMessage(err, 'Failed to approve statement.'));
     } finally {
       setApproving(false);
     }
   }
 
   async function handleDelete() {
-    if (!detail) return;
+    if (!detail || deleting) return;
+    const deletedId = detail.statement.id;
+    const nextCandidate =
+      filteredStatements.find((s) => s.id !== deletedId)?.id ??
+      statements.find((s) => s.id !== deletedId)?.id ??
+      null;
+
+    setDeleting(true);
     setErrorMsg(null);
     try {
-      await deleteStatement(detail.statement.id);
+      await deleteStatement(deletedId);
+      detailCacheRef.current.delete(deletedId);
       setDetail(null);
-      onSelectStatement(null);
+      setConfirmDelete(false);
+      onSelectStatement(nextCandidate);
       onDataChanged();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Delete failed.');
+      setErrorMsg(getErrorMessage(err, 'Failed to delete statement.'));
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  function jumpToRow(pageNumber: number | null, rowIndex: number | null) {
+    if (rowIndex === null || !detail) return;
+    const targetTxn = detail.transactions.find(
+      (t) =>
+        t.source_row_index === rowIndex &&
+        (pageNumber === null || t.page_number === pageNumber),
+    );
+    const key = targetTxn
+      ? `${targetTxn.page_number}-${targetTxn.source_row_index}`
+      : `${pageNumber ?? 1}-${rowIndex}`;
+    setHighlightedRowKey(key);
+    if (targetTxn) {
+      setExpandedRowId(targetTxn.id);
+    }
+    const el = document.getElementById(`staging-row-${key}`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   }
 
   const stmt = detail?.statement ?? null;
   const isApproved = stmt?.approval_status === 'APPROVED';
   const isFlagged = stmt?.reconciliation_status === 'FLAGGED';
-  const activeCount = detail
-    ? detail.transactions.filter((t) => t.review_status !== 'REJECTED').length
-    : 0;
+  const activeRowCount =
+    detail?.transactions.filter((t) => t.review_status !== 'REJECTED').length ?? 0;
+
+  // Smart column visibility: hide Post Date, Ref, and Balance when empty for this statement.
+  const hasPostDate = Boolean(detail?.transactions.some((t) => Boolean(t.post_date)));
+  const hasRef = Boolean(detail?.transactions.some((t) => Boolean(t.reference)));
+  const hasBalance = Boolean(
+    detail?.transactions.some((t) => t.running_balance !== null && t.running_balance !== ''),
+  );
+  const visibleColCount =
+    7 + (hasPostDate ? 1 : 0) + (hasRef ? 1 : 0) + (hasBalance ? 1 : 0);
+
   const canApprove =
     Boolean(stmt) &&
     !isApproved &&
     !approving &&
     (!isFlagged || (overrideFlagged && approvalNote.trim().length > 0));
 
+  const nextPendingStatement = statements.find(
+    (s) => s.approval_status === 'PENDING' && s.id !== stmt?.id,
+  );
+
+  function handleEditKeyDown(e: React.KeyboardEvent, txnId: number) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      void saveEdit(txnId);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      cancelEdit();
+    }
+  }
+
   return (
     <div>
       <div className="page-header">
         <div>
-          <h1 className="page-title">Staging Review &amp; Reconciliation Gate</h1>
+          <h1 className="page-title">Staging Review &amp; Verification Gate</h1>
           <p className="page-lead">
-            Verify statement math, inspect raw PDF provenance, edit or reject flagged
-            rows, and explicitly approve into the ledger.
+            Confirm every statement reconciles against its printed balances, inspect raw
+            PDF lines, and explicitly approve transactions into your ledger.
           </p>
         </div>
       </div>
 
       <div className="staging-layout">
-        <aside className="sidebar" aria-label="Staged statements list">
-          <div className="filter-pills">
+        {/* Sticky Statement Rail */}
+        <aside className="sidebar" aria-label="Uploaded statements">
+          <div className="filter-pills" role="group" aria-label="Filter statements">
             {(
               [
-                ['ALL', 'All'],
-                ['PENDING', 'Pending'],
-                ['FLAGGED', 'Flagged'],
-                ['APPROVED', 'Approved'],
+                ['ALL', `All (${counts.ALL})`],
+                ['PENDING', `Pending (${counts.PENDING})`],
+                ['FLAGGED', `Needs Review (${counts.FLAGGED})`],
+                ['APPROVED', `Approved (${counts.APPROVED})`],
               ] as const
             ).map(([key, label]) => (
               <button
                 key={key}
                 type="button"
-                id={`filter-stmt-${key.toLowerCase()}`}
                 className={`filter-pill${filter === key ? ' active' : ''}`}
+                aria-pressed={filter === key}
                 onClick={() => setFilter(key)}
               >
                 {label}
@@ -245,189 +343,257 @@ export function StagingReviewView({
 
           <div className="stmt-list">
             {filteredStatements.length === 0 ? (
-              <div className="surface surface-pad empty-state" style={{ padding: 24 }}>
+              <div className="surface surface-pad" style={{ fontSize: 13, color: 'var(--ink-muted)' }}>
                 No statements match this filter.
               </div>
             ) : (
-              filteredStatements.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  id={`stmt-card-${item.id}`}
-                  className={`stmt-card${selectedStatementId === item.id ? ' selected' : ''}`}
-                  onClick={() => onSelectStatement(item.id)}
-                >
-                  <div className="stmt-card-top">
-                    <span className="stmt-bank">
-                      {item.bank_name || 'Unknown Bank'}
-                    </span>
-                    {item.approval_status === 'APPROVED' ? (
-                      <span className="badge badge-pass">Approved</span>
-                    ) : item.reconciliation_status === 'FLAGGED' ? (
-                      <span className="badge badge-flag">Flagged</span>
-                    ) : (
-                      <span className="badge badge-neutral">Pending</span>
-                    )}
-                  </div>
-                  <div className="stmt-meta">
-                    <span className="mono">
-                      {item.period_start} → {item.period_end}
-                    </span>
-                  </div>
-                  <div className="stmt-meta">
-                    <span>
-                      {item.transaction_count} rows · {item.currency}
-                    </span>
-                    <span className="mono">Δ {item.discrepancy}</span>
-                  </div>
-                </button>
-              ))
+              filteredStatements.map((s) => {
+                const selected = s.id === selectedStatementId;
+                const badgeClass =
+                  s.approval_status === 'APPROVED'
+                    ? 'badge-pass'
+                    : s.reconciliation_status === 'FLAGGED'
+                      ? 'badge-flag'
+                      : 'badge-neutral';
+                const badgeLabel =
+                  s.approval_status === 'APPROVED'
+                    ? 'Approved'
+                    : s.reconciliation_status === 'FLAGGED'
+                      ? 'Needs Review'
+                      : 'Ready';
+                const hasGap = !isZeroAmount(s.discrepancy);
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className={`stmt-card${selected ? ' selected' : ''}`}
+                    aria-current={selected ? 'true' : undefined}
+                    onClick={() => onSelectStatement(s.id)}
+                  >
+                    <div className="stmt-card-top">
+                      <span className="stmt-bank">{s.bank_name ?? 'Unknown Bank'}</span>
+                      <span className={`badge ${badgeClass}`}>{badgeLabel}</span>
+                    </div>
+                    <div className="stmt-meta mono">
+                      {s.period_start} &rarr; {s.period_end}
+                    </div>
+                    <div
+                      className="stmt-meta"
+                      style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
+                    >
+                      <span>
+                        {s.transaction_count} rows · {s.currency}
+                      </span>
+                      <span
+                        className="mono"
+                        style={{
+                          fontWeight: hasGap ? 700 : 500,
+                          color: hasGap ? 'var(--status-flag-fg)' : 'var(--ink-muted)',
+                        }}
+                        title={
+                          hasGap
+                            ? `Reconciliation gap of ${s.discrepancy} ${s.currency}`
+                            : 'Reconciles exactly to 0.00'
+                        }
+                      >
+                        {hasGap
+                          ? `Gap ${formatMoney(s.discrepancy, { sign: 'always' })}`
+                          : 'Balanced'}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })
             )}
           </div>
         </aside>
 
-        <section className="surface surface-pad" aria-label="Statement review workspace">
-          {loadingDetail && (
-            <div className="empty-state">Loading statement details…</div>
-          )}
-
-          {!loadingDetail && !detail && (
-            <div className="empty-state">
-              Select a statement from the left rail to inspect its reconciliation and
-              staged transactions.
+        {/* Statement Detail Pane */}
+        <section className="surface surface-pad" style={{ minWidth: 0 }}>
+          {!stmt && loadingDetail && (
+            <div className="stack-gap" aria-busy="true" aria-label="Loading statement details">
+              <div className="skeleton-line" style={{ width: '48%', height: 22 }} />
+              <div className="recon-strip">
+                {[1, 2, 3, 4, 5, 6].map((n) => (
+                  <div key={n} className="skeleton-block" />
+                ))}
+              </div>
+              <div className="skeleton-block" style={{ height: 220 }} />
             </div>
           )}
 
-          {!loadingDetail && detail && stmt && (
-            <>
+          {!loadingDetail && !stmt && (
+            <div className="empty-state">
+              Select a statement on the left to inspect its reconciliation totals and
+              transactions.
+            </div>
+          )}
+
+          {stmt && detail && (
+            <div className={loadingDetail ? 'busy-fade' : undefined}>
+              {/* Header */}
               <div
                 style={{
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'flex-start',
-                  gap: 12,
                   flexWrap: 'wrap',
-                  marginBottom: 16,
+                  gap: 12,
+                  marginBottom: 14,
                 }}
               >
                 <div>
-                  <h2 style={{ margin: 0, fontSize: 18 }}>
-                    {stmt.bank_name || 'Unknown Bank'}{' '}
+                  <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>
+                    {stmt.bank_name ?? 'Unknown Bank'}{' '}
                     {stmt.account_number_masked && (
-                      <span
-                        className="mono"
-                        style={{ fontSize: 14, color: 'var(--ink-secondary)' }}
-                      >
+                      <span className="mono" style={{ fontWeight: 500, color: 'var(--ink-secondary)', fontSize: 14 }}>
                         ({stmt.account_number_masked})
                       </span>
                     )}
                   </h2>
-                  <p className="page-lead">
+                  <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginTop: 3 }}>
                     <span className="mono">
                       {stmt.period_start} to {stmt.period_end}
                     </span>{' '}
-                    · {stmt.statement_type === 'credit_card' ? 'Credit Card' : 'Checking'}{' '}
-                    · Parser: <span className="mono">{stmt.parser_name}</span> ·{' '}
+                    · {stmt.statement_type === 'credit_card' ? 'Credit Card' : 'Checking'} ·{' '}
                     {stmt.page_count} page{stmt.page_count === 1 ? '' : 's'}
-                    {stmt.was_encrypted ? ' · Decrypted in-memory' : ''}
-                  </p>
+                    <span
+                      style={{ color: 'var(--ink-muted)', marginLeft: 8 }}
+                      title={`Parser adapter: ${stmt.parser_name}`}
+                    >
+                      ({stmt.parser_name})
+                    </span>
+                  </div>
                 </div>
 
-                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                   <span
                     className={`badge ${
-                      stmt.reconciliation_status === 'PASSED'
-                        ? 'badge-pass'
-                        : 'badge-flag'
+                      stmt.reconciliation_status === 'PASSED' ? 'badge-pass' : 'badge-flag'
                     }`}
                   >
-                    Reconciliation: {stmt.reconciliation_status}
+                    {stmt.reconciliation_status === 'PASSED'
+                      ? 'Balanced'
+                      : 'Discrepancy Flagged'}
                   </span>
-                  <span
-                    className={`badge ${
-                      stmt.approval_status === 'APPROVED'
-                        ? 'badge-pass'
-                        : 'badge-neutral'
-                    }`}
-                  >
-                    Ledger: {stmt.approval_status}
+                  <span className={`badge ${isApproved ? 'badge-pass' : 'badge-neutral'}`}>
+                    {isApproved ? 'In Approved Ledger' : 'Staged (Pending)'}
                   </span>
                 </div>
               </div>
 
-              {errorMsg && <div className="error-banner">{errorMsg}</div>}
+              {errorMsg && (
+                <div className="error-banner" role="alert">
+                  {errorMsg}
+                </div>
+              )}
               {successMsg && (
                 <div
+                  className="success-banner"
+                  role="status"
                   style={{
-                    padding: '10px 14px',
-                    borderRadius: 6,
-                    background: 'var(--status-pass-bg)',
-                    border: '1px solid var(--status-pass-border)',
-                    color: 'var(--status-pass-fg)',
-                    fontSize: 13,
-                    marginBottom: 12,
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 8,
                   }}
                 >
-                  {successMsg}
+                  <span>{successMsg}</span>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    {nextPendingStatement && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        onClick={() => onSelectStatement(nextPendingStatement.id)}
+                      >
+                        Next Pending Statement &rarr;
+                      </button>
+                    )}
+                    {onOpenLedger && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={onOpenLedger}
+                      >
+                        View Approved Ledger &rarr;
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 
               {/* Reconciliation Math Strip */}
-              <div className="recon-grid">
-                <div className="recon-cell">
-                  <div className="recon-label">Opening ({stmt.currency})</div>
-                  <div className="recon-value">{stmt.opening_balance}</div>
+              <div
+                className="recon-strip"
+                title={
+                  stmt.statement_type === 'credit_card'
+                    ? 'Credit card balance check: Opening + Debits − Credits = Closing'
+                    : 'Checking balance check: Opening + Credits − Debits = Closing'
+                }
+              >
+                <div className="recon-card">
+                  <span className="recon-label">Opening ({stmt.currency})</span>
+                  <span className="recon-val mono">{formatMoney(stmt.opening_balance)}</span>
                 </div>
-                <div className="recon-cell">
-                  <div className="recon-label">Total Debits</div>
-                  <div className="recon-value amt-debit">{stmt.total_debits}</div>
+                <div className="recon-card">
+                  <span className="recon-label">Total Debits</span>
+                  <span className="recon-val mono amount-debit">
+                    {formatMoney(stmt.total_debits, { sign: 'debit' })}
+                  </span>
                 </div>
-                <div className="recon-cell">
-                  <div className="recon-label">Total Credits</div>
-                  <div className="recon-value amt-credit">{stmt.total_credits}</div>
+                <div className="recon-card">
+                  <span className="recon-label">Total Credits</span>
+                  <span className="recon-val mono amount-credit">
+                    {formatMoney(stmt.total_credits, { sign: 'credit' })}
+                  </span>
                 </div>
-                <div className="recon-cell">
-                  <div className="recon-label">Computed Closing</div>
-                  <div className="recon-value">{stmt.computed_closing_balance}</div>
+                <div className="recon-card">
+                  <span className="recon-label">Computed Closing</span>
+                  <span className="recon-val mono">
+                    {formatMoney(stmt.computed_closing_balance)}
+                  </span>
                 </div>
-                <div className="recon-cell">
-                  <div className="recon-label">Printed Closing</div>
-                  <div className="recon-value">{stmt.closing_balance}</div>
+                <div className="recon-card">
+                  <span className="recon-label">Printed Closing</span>
+                  <span className="recon-val mono">{formatMoney(stmt.closing_balance)}</span>
                 </div>
                 <div
-                  className={`recon-cell ${
-                    stmt.reconciliation_status === 'PASSED' ? 'pass' : 'flag'
+                  className={`recon-card ${
+                    isZeroAmount(stmt.discrepancy) ? 'pass' : 'flag'
                   }`}
                 >
-                  <div className="recon-label">Discrepancy</div>
-                  <div className="recon-value">{stmt.discrepancy}</div>
+                  <span className="recon-label">Difference ({stmt.currency})</span>
+                  <span className="recon-val mono">
+                    {formatMoney(stmt.discrepancy, { sign: 'always' })}
+                  </span>
                 </div>
               </div>
 
               {/* Validation Issues */}
               {detail.validation_errors.length > 0 && (
-                <div className="issues-box" role="alert">
-                  <p className="issues-box-title">
-                    Validation Issues ({detail.validation_errors.length})
-                  </p>
+                <div className="issues-panel" role="alert">
+                  <div className="issues-panel-title">
+                    {detail.validation_errors.length} Verification Issue
+                    {detail.validation_errors.length === 1 ? '' : 's'} Found
+                  </div>
                   {detail.validation_errors.map((issue, idx) => (
-                    <div key={`${issue.code}-${idx}`} className="issue-item">
-                      <div>
-                        <strong className="mono">{issue.code}</strong>: {issue.message}
-                      </div>
+                    <div key={`${issue.code}-${idx}`} className="issue-row">
+                      <span>
+                        <strong title={`Technical code: ${issue.code}`}>
+                          {formatValidationCode(issue.code)}
+                        </strong>
+                        : {issue.message}
+                      </span>
                       {issue.source_row_index !== null && (
                         <button
                           type="button"
                           className="btn btn-sm"
-                          onClick={() => {
-                            setHighlightedRowIdx(issue.source_row_index);
-                            const el = document.getElementById(
-                              `staging-row-idx-${issue.source_row_index}`,
-                            );
-                            el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                          }}
+                          onClick={() =>
+                            jumpToRow(issue.page_number, issue.source_row_index)
+                          }
                         >
-                          Jump to P{issue.page_number} · Row {issue.source_row_index}
+                          Jump to P{issue.page_number ?? '?'} · Row {issue.source_row_index}
                         </button>
                       )}
                     </div>
@@ -435,22 +601,34 @@ export function StagingReviewView({
                 </div>
               )}
 
-              {/* Staged Transactions Table */}
+              {/* Transactions Table */}
               <div className="table-wrap">
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th>#</th>
-                      <th>Pg</th>
-                      <th>Txn Date</th>
-                      <th>Post Date</th>
-                      <th>Description</th>
-                      <th>Ref</th>
-                      <th className="num">Debit</th>
-                      <th className="num">Credit</th>
-                      <th className="num">Balance</th>
-                      <th>Status</th>
-                      <th>Actions</th>
+                      <th scope="col">#</th>
+                      <th scope="col">Pg</th>
+                      <th scope="col">Date</th>
+                      {hasPostDate && <th scope="col">Posted</th>}
+                      <th scope="col" style={{ minWidth: 260 }}>
+                        Description
+                      </th>
+                      {hasRef && <th scope="col">Ref</th>}
+                      <th scope="col" className="num">
+                        Debit
+                      </th>
+                      <th scope="col" className="num">
+                        Credit
+                      </th>
+                      {hasBalance && (
+                        <th scope="col" className="num">
+                          Balance
+                        </th>
+                      )}
+                      <th scope="col">Check</th>
+                      <th scope="col" className="sticky-actions-col">
+                        Actions
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
@@ -458,82 +636,87 @@ export function StagingReviewView({
                       const isEditing = editingRowId === txn.id && draft !== null;
                       const isExpanded = expandedRowId === txn.id;
                       const isRejected = txn.review_status === 'REJECTED';
-                      const rowClass = [
-                        isRejected
-                          ? 'row-rejected'
-                          : txn.reconciliation_status === 'FLAGGED'
-                            ? 'row-flagged'
-                            : '',
-                        highlightedRowIdx === txn.source_row_index
-                          ? 'row-highlight'
-                          : '',
+                      const rowFlagged = txn.reconciliation_status === 'FLAGGED';
+                      const rowKey = `${txn.page_number}-${txn.source_row_index}`;
+                      const isHighlighted = highlightedRowKey === rowKey;
+                      const isLongDesc = txn.description.length > 90;
+                      const isDescExpanded = Boolean(expandedDescIds[txn.id]);
+
+                      const rowClasses = [
+                        isRejected ? 'row-rejected' : '',
+                        rowFlagged && !isRejected ? 'row-flagged' : '',
+                        isHighlighted ? 'row-highlighted' : '',
                       ]
                         .filter(Boolean)
                         .join(' ');
 
                       return (
                         <Fragment key={txn.id}>
-                          <tr
-                            id={`staging-row-idx-${txn.source_row_index}`}
-                            className={rowClass}
-                          >
-                            <td className="mono">{txn.source_row_index}</td>
-                            <td className="mono">{txn.page_number}</td>
+                          <tr id={`staging-row-${rowKey}`} className={rowClasses}>
+                            <td className="mono cell-nowrap">{txn.source_row_index}</td>
+                            <td className="mono cell-nowrap">{txn.page_number}</td>
 
-                            {isEditing && draft ? (
+                            {isEditing ? (
                               <>
                                 <td>
                                   <input
                                     className="input input-sm mono"
-                                    style={{ width: 105 }}
+                                    style={{ width: 112 }}
+                                    aria-label="Transaction date"
                                     value={draft.transaction_date}
+                                    onKeyDown={(e) => handleEditKeyDown(e, txn.id)}
                                     onChange={(e) =>
-                                      setDraft({
-                                        ...draft,
-                                        transaction_date: e.target.value,
-                                      })
+                                      setDraft({ ...draft, transaction_date: e.target.value })
                                     }
                                   />
                                 </td>
-                                <td>
-                                  <input
-                                    className="input input-sm mono"
-                                    style={{ width: 105 }}
-                                    value={draft.post_date}
-                                    placeholder="YYYY-MM-DD"
-                                    onChange={(e) =>
-                                      setDraft({ ...draft, post_date: e.target.value })
-                                    }
-                                  />
-                                </td>
+                                {hasPostDate && (
+                                  <td>
+                                    <input
+                                      className="input input-sm mono"
+                                      style={{ width: 108 }}
+                                      aria-label="Post date"
+                                      value={draft.post_date}
+                                      onKeyDown={(e) => handleEditKeyDown(e, txn.id)}
+                                      onChange={(e) =>
+                                        setDraft({ ...draft, post_date: e.target.value })
+                                      }
+                                    />
+                                  </td>
+                                )}
                                 <td>
                                   <input
                                     className="input input-sm"
-                                    style={{ width: '100%', minWidth: 180 }}
+                                    style={{ width: '100%', minWidth: 220 }}
+                                    aria-label="Description"
                                     value={draft.description}
+                                    onKeyDown={(e) => handleEditKeyDown(e, txn.id)}
                                     onChange={(e) =>
-                                      setDraft({
-                                        ...draft,
-                                        description: e.target.value,
-                                      })
+                                      setDraft({ ...draft, description: e.target.value })
                                     }
                                   />
                                 </td>
-                                <td>
-                                  <input
-                                    className="input input-sm mono"
-                                    style={{ width: 95 }}
-                                    value={draft.reference}
-                                    onChange={(e) =>
-                                      setDraft({ ...draft, reference: e.target.value })
-                                    }
-                                  />
-                                </td>
+                                {hasRef && (
+                                  <td>
+                                    <input
+                                      className="input input-sm mono"
+                                      style={{ width: 96 }}
+                                      aria-label="Reference"
+                                      value={draft.reference}
+                                      onKeyDown={(e) => handleEditKeyDown(e, txn.id)}
+                                      onChange={(e) =>
+                                        setDraft({ ...draft, reference: e.target.value })
+                                      }
+                                    />
+                                  </td>
+                                )}
                                 <td className="num">
                                   <input
                                     className="input input-sm mono"
-                                    style={{ width: 85, textAlign: 'right' }}
+                                    style={{ width: 92, textAlign: 'right' }}
+                                    aria-label="Debit amount"
                                     value={draft.debit}
+                                    onKeyDown={(e) => handleEditKeyDown(e, txn.id)}
                                     onChange={(e) =>
                                       setDraft({ ...draft, debit: e.target.value })
                                     }
@@ -542,97 +725,141 @@ export function StagingReviewView({
                                 <td className="num">
                                   <input
                                     className="input input-sm mono"
-                                    style={{ width: 85, textAlign: 'right' }}
+                                    style={{ width: 92, textAlign: 'right' }}
+                                    aria-label="Credit amount"
                                     value={draft.credit}
+                                    onKeyDown={(e) => handleEditKeyDown(e, txn.id)}
                                     onChange={(e) =>
                                       setDraft({ ...draft, credit: e.target.value })
                                     }
                                   />
                                 </td>
-                                <td className="num">{txn.running_balance ?? '—'}</td>
+                                {hasBalance && (
+                                  <td className="num mono cell-nowrap">
+                                    {formatMoney(txn.running_balance)}
+                                  </td>
+                                )}
                                 <td>
                                   <span className="badge badge-neutral">Editing</span>
                                 </td>
-                                <td style={{ whiteSpace: 'nowrap' }}>
-                                  <button
-                                    type="button"
-                                    id={`save-row-${txn.id}`}
-                                    className="btn btn-primary btn-sm"
-                                    disabled={savingRowId === txn.id}
-                                    onClick={() => void saveEdit(txn.id)}
-                                  >
-                                    Save
-                                  </button>{' '}
-                                  <button
-                                    type="button"
-                                    className="btn btn-sm"
-                                    onClick={() => {
-                                      setEditingRowId(null);
-                                      setDraft(null);
-                                    }}
-                                  >
-                                    Cancel
-                                  </button>
+                                <td className="sticky-actions-col">
+                                  <div style={{ display: 'flex', gap: 4 }}>
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-ghost"
+                                      aria-expanded={isExpanded}
+                                      onClick={() =>
+                                        setExpandedRowId(isExpanded ? null : txn.id)
+                                      }
+                                    >
+                                      {isExpanded ? 'Hide PDF' : 'PDF'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-primary"
+                                      disabled={savingRowId === txn.id}
+                                      onClick={() => void saveEdit(txn.id)}
+                                    >
+                                      Save
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm"
+                                      onClick={cancelEdit}
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
                                 </td>
                               </>
                             ) : (
                               <>
-                                <td className="mono">{txn.transaction_date}</td>
-                                <td className="mono">{txn.post_date ?? '—'}</td>
-                                <td className="desc-col">{txn.description}</td>
-                                <td className="mono">{txn.reference ?? '—'}</td>
-                                <td
-                                  className={`num${txn.debit_minor > 0 ? ' amt-debit' : ''}`}
-                                >
-                                  {txn.debit_minor > 0 ? txn.debit : '—'}
-                                </td>
-                                <td
-                                  className={`num${txn.credit_minor > 0 ? ' amt-credit' : ''}`}
-                                >
-                                  {txn.credit_minor > 0 ? txn.credit : '—'}
-                                </td>
-                                <td className="num">{txn.running_balance ?? '—'}</td>
+                                <td className="mono cell-nowrap">{txn.transaction_date}</td>
+                                {hasPostDate && (
+                                  <td className="mono cell-nowrap">
+                                    {txn.post_date ?? '—'}
+                                  </td>
+                                )}
                                 <td>
+                                  <div
+                                    className={`desc-clamp${isDescExpanded ? ' expanded' : ''}`}
+                                  >
+                                    {txn.description}
+                                  </div>
+                                  {isLongDesc && (
+                                    <button
+                                      type="button"
+                                      className="desc-expand-btn"
+                                      onClick={() =>
+                                        setExpandedDescIds((prev) => ({
+                                          ...prev,
+                                          [txn.id]: !prev[txn.id],
+                                        }))
+                                      }
+                                    >
+                                      {isDescExpanded ? 'Show less' : 'Show more'}
+                                    </button>
+                                  )}
+                                </td>
+                                {hasRef && (
+                                  <td className="mono cell-nowrap">{txn.reference ?? '—'}</td>
+                                )}
+                                <td className="num mono cell-nowrap amount-debit">
+                                  {txn.debit_minor > 0
+                                    ? formatMoney(txn.debit, { sign: 'debit' })
+                                    : '—'}
+                                </td>
+                                <td className="num mono cell-nowrap amount-credit">
+                                  {txn.credit_minor > 0
+                                    ? formatMoney(txn.credit, { sign: 'credit' })
+                                    : '—'}
+                                </td>
+                                {hasBalance && (
+                                  <td className="num mono cell-nowrap">
+                                    {formatMoney(txn.running_balance)}
+                                  </td>
+                                )}
+                                <td className="cell-nowrap">
                                   {isRejected ? (
-                                    <span className="badge badge-neutral">Rejected</span>
-                                  ) : txn.reconciliation_status === 'FLAGGED' ? (
+                                    <span className="badge badge-neutral">Excluded</span>
+                                  ) : rowFlagged ? (
                                     <span className="badge badge-flag">Flagged</span>
                                   ) : (
-                                    <span className="badge badge-pass">Passed</span>
+                                    <span className="badge badge-pass">OK</span>
                                   )}
                                 </td>
-                                <td style={{ whiteSpace: 'nowrap' }}>
-                                  <button
-                                    type="button"
-                                    id={`prov-row-${txn.id}`}
-                                    className="btn btn-ghost btn-sm"
-                                    onClick={() =>
-                                      setExpandedRowId(isExpanded ? null : txn.id)
-                                    }
-                                  >
-                                    {isExpanded ? 'Hide Raw' : 'Raw'}
-                                  </button>
-                                  {!isApproved && (
-                                    <>
-                                      <button
-                                        type="button"
-                                        id={`edit-row-${txn.id}`}
-                                        className="btn btn-ghost btn-sm"
-                                        onClick={() => startEdit(txn)}
-                                      >
-                                        Edit
-                                      </button>
-                                      <button
-                                        type="button"
-                                        id={`toggle-reject-${txn.id}`}
-                                        className="btn btn-ghost btn-sm"
-                                        disabled={savingRowId === txn.id}
-                                        onClick={() => void toggleReject(txn)}
-                                      >
-                                        {isRejected ? 'Restore' : 'Reject'}
-                                      </button>
-                                    </>
-                                  )}
+                                <td className="sticky-actions-col">
+                                  <div style={{ display: 'flex', gap: 4 }}>
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-ghost"
+                                      aria-expanded={isExpanded}
+                                      onClick={() =>
+                                        setExpandedRowId(isExpanded ? null : txn.id)
+                                      }
+                                    >
+                                      {isExpanded ? 'Hide PDF' : 'PDF'}
+                                    </button>
+                                    {!isApproved && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          className="btn btn-sm btn-ghost"
+                                          onClick={() => startEdit(txn)}
+                                        >
+                                          Edit
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="btn btn-sm btn-ghost"
+                                          disabled={savingRowId === txn.id}
+                                          onClick={() => void toggleReject(txn)}
+                                        >
+                                          {isRejected ? 'Restore' : 'Exclude'}
+                                        </button>
+                                      </>
+                                    )}
+                                  </div>
                                 </td>
                               </>
                             )}
@@ -640,49 +867,43 @@ export function StagingReviewView({
 
                           {isExpanded && (
                             <tr className="provenance-row">
-                              <td colSpan={11}>
-                                <div
-                                  style={{
-                                    display: 'flex',
-                                    gap: 16,
-                                    fontSize: 12,
-                                    color: 'var(--ink-secondary)',
-                                  }}
-                                >
-                                  <span>
-                                    <strong>Statement ID:</strong>{' '}
-                                    <span className="mono">{txn.statement_id}</span>
-                                  </span>
-                                  <span>
-                                    <strong>Page:</strong>{' '}
-                                    <span className="mono">{txn.page_number}</span>
-                                  </span>
-                                  <span>
-                                    <strong>Source Row:</strong>{' '}
-                                    <span className="mono">{txn.source_row_index}</span>
-                                  </span>
-                                  <span>
-                                    <strong>Signed Minor Units:</strong>{' '}
-                                    <span className="mono">{txn.signed_amount_minor}</span>
-                                  </span>
-                                </div>
-                                <pre className="raw-line-pre">{txn.raw_text_line}</pre>
-                                {txn.validation_errors.length > 0 && (
-                                  <div
-                                    style={{
-                                      marginTop: 8,
-                                      fontSize: 12,
-                                      color: 'var(--status-flag-fg)',
-                                    }}
-                                  >
-                                    {txn.validation_errors.map((err, i) => (
-                                      <div key={i}>
-                                        <strong className="mono">{err.code}</strong>:{' '}
-                                        {err.message}
-                                      </div>
-                                    ))}
+                              <td colSpan={visibleColCount}>
+                                <div className="provenance-box">
+                                  <div className="provenance-meta">
+                                    <span>
+                                      <strong>Statement:</strong> #{txn.statement_id}
+                                    </span>
+                                    <span>
+                                      <strong>Page:</strong> {txn.page_number}
+                                    </span>
+                                    <span>
+                                      <strong>Row:</strong> {txn.source_row_index}
+                                    </span>
+                                    {txn.post_date && (
+                                      <span>
+                                        <strong>Post Date:</strong> {txn.post_date}
+                                      </span>
+                                    )}
+                                    {txn.reference && (
+                                      <span>
+                                        <strong>Ref:</strong> {txn.reference}
+                                      </span>
+                                    )}
                                   </div>
-                                )}
+                                  <div className="provenance-raw">{txn.raw_text_line}</div>
+                                  {txn.validation_errors.length > 0 && (
+                                    <div style={{ marginTop: 8, color: 'var(--status-flag-fg)' }}>
+                                      {txn.validation_errors.map((e, i) => (
+                                        <div key={i}>
+                                          <strong title={`Technical code: ${e.code}`}>
+                                            {formatValidationCode(e.code)}
+                                          </strong>
+                                          : {e.message}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
                               </td>
                             </tr>
                           )}
@@ -693,19 +914,17 @@ export function StagingReviewView({
                 </table>
               </div>
 
-              {/* Explicit Staging Gate Approval Bar */}
+              {/* Approval / Audit Gate */}
               <div className="approval-bar">
                 {isApproved ? (
-                  <div className="approval-bar-row">
-                    <div>
-                      <strong>Approved &amp; Committed to Ledger</strong>
-                      <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
-                        Approved at{' '}
-                        <span className="mono">{stmt.approved_at ?? '—'}</span>
-                        {stmt.approval_note ? ` · Note: ${stmt.approval_note}` : ''}
+                  <div style={{ fontSize: 13, color: 'var(--status-pass-fg)' }}>
+                    <strong>Approved &amp; committed to ledger</strong>
+                    {stmt.approved_at ? ` on ${formatTimestamp(stmt.approved_at)}` : ''}.
+                    {stmt.approval_note && (
+                      <div style={{ color: 'var(--ink-secondary)', marginTop: 4 }}>
+                        Audit note: {stmt.approval_note}
                       </div>
-                    </div>
-                    <span className="badge badge-pass">Immutable</span>
+                    )}
                   </div>
                 ) : (
                   <>
@@ -718,55 +937,57 @@ export function StagingReviewView({
                             checked={overrideFlagged}
                             onChange={(e) => setOverrideFlagged(e.target.checked)}
                           />
-                          I acknowledge this statement is FLAGGED (discrepancy:{' '}
-                          <span className="mono">
-                            {stmt.discrepancy} {stmt.currency}
-                          </span>
-                          ) and want to commit {activeCount} active rows anyway.
+                          I reviewed the balance difference ({formatMoney(stmt.discrepancy, { sign: 'always' })}{' '}
+                          {stmt.currency}) and want to approve anyway
                         </label>
-                        <input
-                          id="input-approval-note"
-                          type="text"
-                          className="input"
-                          placeholder="Required audit note (e.g., 0.01 AED bank summary rounding mismatch)"
-                          value={approvalNote}
-                          onChange={(e) => setApprovalNote(e.target.value)}
-                        />
+                        <div className="field-group">
+                          <label htmlFor="input-approval-note" className="field-label">
+                            Audit note (required for flagged override)
+                          </label>
+                          <input
+                            id="input-approval-note"
+                            type="text"
+                            className="input"
+                            placeholder="e.g. Verified 0.01 AED bank-side summary rounding"
+                            value={approvalNote}
+                            onChange={(e) => setApprovalNote(e.target.value)}
+                          />
+                        </div>
                       </div>
                     )}
 
                     <div className="approval-bar-row">
-                      <div>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                         {!confirmDelete ? (
                           <button
                             type="button"
-                            id="btn-delete-staged"
                             className="btn btn-danger btn-sm"
                             onClick={() => setConfirmDelete(true)}
                           >
                             Delete Staged Statement
                           </button>
                         ) : (
-                          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                            <span style={{ fontSize: 12, color: 'var(--status-err-fg)' }}>
-                              Delete this unapproved statement?
+                          <>
+                            <span style={{ fontSize: 12, color: 'var(--status-err-fg)', fontWeight: 600 }}>
+                              Delete this staged statement?
                             </span>
                             <button
                               type="button"
-                              id="btn-confirm-delete"
                               className="btn btn-danger btn-sm"
+                              disabled={deleting}
                               onClick={() => void handleDelete()}
                             >
-                              Confirm Delete
+                              {deleting ? 'Deleting…' : 'Confirm Delete'}
                             </button>
                             <button
                               type="button"
                               className="btn btn-sm"
+                              disabled={deleting}
                               onClick={() => setConfirmDelete(false)}
                             >
                               Cancel
                             </button>
-                          </div>
+                          </>
                         )}
                       </div>
 
@@ -779,15 +1000,13 @@ export function StagingReviewView({
                       >
                         {approving
                           ? 'Committing…'
-                          : isFlagged
-                            ? `Approve Flagged Statement (${activeCount} Rows)`
-                            : `Approve & Commit ${activeCount} Rows to Ledger`}
+                          : `Approve & Commit ${activeRowCount} Row${activeRowCount === 1 ? '' : 's'} to Ledger`}
                       </button>
                     </div>
                   </>
                 )}
               </div>
-            </>
+            </div>
           )}
         </section>
       </div>

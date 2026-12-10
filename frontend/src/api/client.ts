@@ -11,6 +11,8 @@ import type {
   LedgerTransaction,
   ReapplyRulesResponse,
   RuleCreatePayload,
+  RulePreviewPayload,
+  RulePreviewResponse,
   StagingPatchPayload,
   StagingPatchResponse,
   StatementDetail,
@@ -36,23 +38,65 @@ export class ApiClientError extends Error {
   }
 }
 
+function formatValidationDetail(detail: unknown): string | null {
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail) && detail.length > 0) {
+    const parts = detail.map((item) => {
+      if (item && typeof item === 'object') {
+        const rec = item as { loc?: unknown[]; msg?: string };
+        const field = Array.isArray(rec.loc)
+          ? rec.loc.filter((part) => part !== 'body').join('.')
+          : '';
+        if (field && rec.msg) return `${field}: ${rec.msg}`;
+        if (rec.msg) return rec.msg;
+      }
+      return String(item);
+    });
+    return parts.join('; ');
+  }
+  return null;
+}
+
 async function parseResponse<T>(resp: Response): Promise<T> {
   if (resp.status === 204) {
     return undefined as T;
   }
   const text = await resp.text();
-  const data = text ? JSON.parse(text) : null;
+  let data: unknown = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      if (!resp.ok) {
+        const snippet = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+        throw new ApiClientError(
+          resp.status,
+          'HTTP_ERROR',
+          snippet || `Server returned status ${resp.status}. Is the local API running?`,
+        );
+      }
+      throw new ApiClientError(
+        resp.status,
+        'INVALID_JSON',
+        'Received an unexpected non-JSON response from the local API.',
+      );
+    }
+  }
 
   if (!resp.ok) {
-    const err = data as ApiErrorBody | { detail?: string } | null;
-    if (err && 'error_code' in err && err.error_code) {
+    const err = data as ApiErrorBody | { detail?: unknown } | null;
+    if (err && typeof err === 'object' && 'error_code' in err && err.error_code) {
       throw new ApiClientError(resp.status, err.error_code, err.message, err.details);
     }
     const detail =
-      err && 'detail' in err && typeof err.detail === 'string'
-        ? err.detail
-        : `Request failed with status ${resp.status}`;
-    throw new ApiClientError(resp.status, 'HTTP_ERROR', detail);
+      err && typeof err === 'object' && 'detail' in err
+        ? formatValidationDetail(err.detail)
+        : null;
+    throw new ApiClientError(
+      resp.status,
+      'HTTP_ERROR',
+      detail ?? `Request failed with status ${resp.status}`,
+    );
   }
 
   return data as T;
@@ -119,8 +163,9 @@ export async function getStatementCoverage(): Promise<CoverageMatrixResponse> {
 
 export async function getStatementDetail(
   statementId: number,
+  signal?: AbortSignal,
 ): Promise<StatementDetail> {
-  const resp = await fetch(`/api/statements/${statementId}`);
+  const resp = await fetch(`/api/statements/${statementId}`, { signal });
   return parseResponse<StatementDetail>(resp);
 }
 
@@ -187,9 +232,10 @@ function buildLedgerQuery(params?: LedgerQueryParams): string {
 
 export async function listLedgerTransactions(
   params?: LedgerQueryParams,
+  signal?: AbortSignal,
 ): Promise<LedgerListResponse> {
   const qs = buildLedgerQuery(params);
-  const resp = await fetch(`/api/ledger/transactions${qs ? `?${qs}` : ''}`);
+  const resp = await fetch(`/api/ledger/transactions${qs ? `?${qs}` : ''}`, { signal });
   return parseResponse<LedgerListResponse>(resp);
 }
 
@@ -247,6 +293,17 @@ export async function patchRule(
   return parseResponse<CategorizationRule>(resp);
 }
 
+export async function previewRule(
+  payload: RulePreviewPayload,
+): Promise<RulePreviewResponse> {
+  const resp = await fetch('/api/rules/preview', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseResponse<RulePreviewResponse>(resp);
+}
+
 export async function deleteRule(ruleId: number): Promise<void> {
   const resp = await fetch(`/api/rules/${ruleId}`, { method: 'DELETE' });
   return parseResponse<void>(resp);
@@ -274,18 +331,21 @@ export async function overrideTransactionCategory(
   return parseResponse<LedgerTransaction>(resp);
 }
 
-export async function getInsightsDashboard(params?: {
-  date_from?: string;
-  date_to?: string;
-  bank_name?: string;
-  currency?: string;
-}): Promise<DashboardInsights> {
+export async function getInsightsDashboard(
+  params?: {
+    date_from?: string;
+    date_to?: string;
+    bank_name?: string;
+    currency?: string;
+  },
+  signal?: AbortSignal,
+): Promise<DashboardInsights> {
   const query = new URLSearchParams();
   if (params?.date_from) query.set('date_from', params.date_from);
   if (params?.date_to) query.set('date_to', params.date_to);
   if (params?.bank_name) query.set('bank_name', params.bank_name);
   if (params?.currency) query.set('currency', params.currency);
   const qs = query.toString();
-  const resp = await fetch(`/api/insights/dashboard${qs ? `?${qs}` : ''}`);
+  const resp = await fetch(`/api/insights/dashboard${qs ? `?${qs}` : ''}`, { signal });
   return parseResponse<DashboardInsights>(resp);
 }

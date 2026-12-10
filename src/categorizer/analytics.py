@@ -148,6 +148,9 @@ def build_dashboard_insights(
     cat_agg: dict[tuple[int | None, str, str, str], dict[str, int]] = defaultdict(
         lambda: {"net": 0, "tx_count": 0}
     )
+    monthly_cat_agg: dict[str, dict[tuple[int | None, str, str, str], int]] = defaultdict(
+        lambda: defaultdict(int)
+    )
     merchant_agg: dict[str, dict[str, Any]] = {}
     bank_agg: dict[str, dict[str, int]] = defaultdict(
         lambda: {"net": 0, "fees": 0, "cashback": 0, "payments": 0, "tx_count": 0}
@@ -177,8 +180,10 @@ def build_dashboard_insights(
             spend_tx_count += 1
             monthly_agg[month]["gross"] += debit_m
             monthly_agg[month]["tx_count"] += 1
-            cat_agg[(cat_id, cat_slug, cat_name, cat_color)]["net"] += debit_m
-            cat_agg[(cat_id, cat_slug, cat_name, cat_color)]["tx_count"] += 1
+            cat_key = (cat_id, cat_slug, cat_name, cat_color)
+            cat_agg[cat_key]["net"] += debit_m
+            cat_agg[cat_key]["tx_count"] += 1
+            monthly_cat_agg[month][cat_key] += debit_m
             bank_agg[bank]["net"] += debit_m
             bank_agg[bank]["tx_count"] += 1
 
@@ -230,8 +235,10 @@ def build_dashboard_insights(
             monthly_agg[month]["gross"] += debit_m
             monthly_agg[month]["fees"] += debit_m
             monthly_agg[month]["tx_count"] += 1
-            cat_agg[(cat_id, cat_slug, cat_name, cat_color)]["net"] += debit_m
-            cat_agg[(cat_id, cat_slug, cat_name, cat_color)]["tx_count"] += 1
+            cat_key = (cat_id, cat_slug, cat_name, cat_color)
+            cat_agg[cat_key]["net"] += debit_m
+            cat_agg[cat_key]["tx_count"] += 1
+            monthly_cat_agg[month][cat_key] += debit_m
             bank_agg[bank]["net"] += debit_m
             bank_agg[bank]["fees"] += debit_m
             bank_agg[bank]["tx_count"] += 1
@@ -241,8 +248,10 @@ def build_dashboard_insights(
             spend_tx_count += 1
             monthly_agg[month]["refunds"] += credit_m
             monthly_agg[month]["tx_count"] += 1
-            cat_agg[(cat_id, cat_slug, cat_name, cat_color)]["net"] -= credit_m
-            cat_agg[(cat_id, cat_slug, cat_name, cat_color)]["tx_count"] += 1
+            cat_key = (cat_id, cat_slug, cat_name, cat_color)
+            cat_agg[cat_key]["net"] -= credit_m
+            cat_agg[cat_key]["tx_count"] += 1
+            monthly_cat_agg[month][cat_key] -= credit_m
             bank_agg[bank]["net"] -= credit_m
             bank_agg[bank]["tx_count"] += 1
 
@@ -438,6 +447,82 @@ def build_dashboard_insights(
                 )
     outliers.sort(key=lambda x: Decimal(x["amount"]), reverse=True)
 
+    # Period-over-period comparisons (latest month vs prior month, 3-month average, top category mover).
+    latest_month: str | None = None
+    latest_month_spend = zero
+    previous_month: str | None = None
+    previous_month_spend: str | None = None
+    mom_delta_amount: str | None = None
+    mom_delta_pct: str | None = None
+    three_month_avg_spend: str | None = None
+    vs_three_month_avg_amount: str | None = None
+    vs_three_month_avg_pct: str | None = None
+    months_in_average = 0
+    top_mover: dict[str, Any] | None = None
+
+    if monthly_trend:
+        latest_pt = monthly_trend[-1]
+        latest_month = latest_pt["month"]
+        latest_month_spend = Decimal(latest_pt["net_spend"])
+        mom_delta_amount = latest_pt["mom_change_amount"]
+        mom_delta_pct = latest_pt["mom_change_pct"]
+
+        if len(monthly_trend) >= 2:
+            prev_pt = monthly_trend[-2]
+            previous_month = prev_pt["month"]
+            previous_month_spend = prev_pt["net_spend"]
+
+            # 3-month rolling average over the most recent up-to-3 months.
+            window = monthly_trend[-3:]
+            months_in_average = len(window)
+            window_sum = sum((Decimal(p["net_spend"]) for p in window), zero)
+            avg_dec = _quantize_money(window_sum / Decimal(months_in_average), minor)
+            three_month_avg_spend = _fmt_dec(avg_dec)
+            vs_avg_delta = latest_month_spend - avg_dec
+            vs_three_month_avg_amount = _fmt_dec(vs_avg_delta)
+            if avg_dec > zero:
+                vs_avg_pct = (vs_avg_delta * _HUNDRED / avg_dec).quantize(
+                    _PCT_Q, rounding=ROUND_HALF_UP
+                )
+                vs_three_month_avg_pct = format(vs_avg_pct, "f")
+
+            # Top category mover between latest_month and previous_month.
+            curr_cats = monthly_cat_agg.get(latest_month, {})
+            prev_cats = monthly_cat_agg.get(previous_month, {})
+            all_cat_keys = set(curr_cats.keys()) | set(prev_cats.keys())
+            best_key: tuple[int | None, str, str, str] | None = None
+            best_abs_delta = -1
+            for ck in all_cat_keys:
+                c_minor = curr_cats.get(ck, 0)
+                p_minor = prev_cats.get(ck, 0)
+                diff_minor = c_minor - p_minor
+                if abs(diff_minor) > best_abs_delta and diff_minor != 0:
+                    best_abs_delta = abs(diff_minor)
+                    best_key = ck
+
+            if best_key is not None:
+                c_id, _c_slug, c_name, c_color = best_key
+                c_dec = minor_units_to_decimal(curr_cats.get(best_key, 0), minor)
+                p_dec = minor_units_to_decimal(prev_cats.get(best_key, 0), minor)
+                d_dec = c_dec - p_dec
+                d_pct: str | None = None
+                if p_dec > zero:
+                    d_pct = format(
+                        (d_dec * _HUNDRED / p_dec).quantize(_PCT_Q, rounding=ROUND_HALF_UP),
+                        "f",
+                    )
+                top_mover = {
+                    "category_id": c_id,
+                    "category_name": c_name,
+                    "category_color": c_color,
+                    "current_month": latest_month,
+                    "previous_month": previous_month,
+                    "current_spend": _fmt_dec(c_dec),
+                    "previous_spend": _fmt_dec(p_dec),
+                    "delta_amount": _fmt_dec(d_dec),
+                    "delta_pct": d_pct,
+                }
+
     return {
         "kpis": {
             "currency": active_currency,
@@ -454,6 +539,19 @@ def build_dashboard_insights(
             "transaction_count": len(rows),
             "spend_transaction_count": spend_tx_count,
             "uncategorized_count": uncategorized_count,
+        },
+        "comparisons": {
+            "latest_month": latest_month,
+            "latest_month_spend": _fmt_dec(latest_month_spend),
+            "previous_month": previous_month,
+            "previous_month_spend": previous_month_spend,
+            "mom_delta_amount": mom_delta_amount,
+            "mom_delta_pct": mom_delta_pct,
+            "three_month_avg_spend": three_month_avg_spend,
+            "vs_three_month_avg_amount": vs_three_month_avg_amount,
+            "vs_three_month_avg_pct": vs_three_month_avg_pct,
+            "months_in_average": months_in_average,
+            "top_mover": top_mover,
         },
         "available_currencies": avail_currencies,
         "available_banks": avail_banks,

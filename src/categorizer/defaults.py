@@ -53,22 +53,22 @@ class DefaultRuleSpec:
 
 
 DEFAULT_CATEGORIES: tuple[DefaultCategorySpec, ...] = (
-    DefaultCategorySpec("groceries", "Groceries", "EXPENSE", "#2f7d57", True),
-    DefaultCategorySpec("dining_delivery", "Dining & Delivery", "EXPENSE", "#c26d27", True),
-    DefaultCategorySpec("utilities_telecom", "Utilities & Telecom", "EXPENSE", "#2563eb", True),
-    DefaultCategorySpec("transport_rta", "Transport & RTA", "EXPENSE", "#0e7490", True),
+    DefaultCategorySpec("groceries", "Groceries", "EXPENSE", "#15803d", True),
+    DefaultCategorySpec("dining_delivery", "Dining & Delivery", "EXPENSE", "#ea580c", True),
+    DefaultCategorySpec("utilities_telecom", "Utilities & Telecom", "EXPENSE", "#0284c7", True),
+    DefaultCategorySpec("transport_rta", "Transport & RTA", "EXPENSE", "#0d9488", True),
     DefaultCategorySpec("subscriptions_cloud", "Subscriptions & Cloud", "EXPENSE", "#4f46e5", True),
-    DefaultCategorySpec("travel_airlines", "Travel & Airlines", "EXPENSE", "#0369a1", True),
-    DefaultCategorySpec("shopping_retail", "Shopping & Retail", "EXPENSE", "#b45309", True),
-    DefaultCategorySpec("healthcare_pharmacy", "Healthcare & Pharmacy", "EXPENSE", "#be123c", True),
-    DefaultCategorySpec("services_entertainment", "Services & Entertainment", "EXPENSE", "#6d28d9", True),
-    DefaultCategorySpec("fees_interest", "Fees & Interest", "FEE_INTEREST", "#b42318", True),
+    DefaultCategorySpec("travel_airlines", "Travel & Airlines", "EXPENSE", "#1d4ed8", True),
+    DefaultCategorySpec("shopping_retail", "Shopping & Retail", "EXPENSE", "#d97706", True),
+    DefaultCategorySpec("healthcare_pharmacy", "Healthcare & Pharmacy", "EXPENSE", "#e11d48", True),
+    DefaultCategorySpec("services_entertainment", "Services & Entertainment", "EXPENSE", "#a21caf", True),
+    DefaultCategorySpec("fees_interest", "Fees & Interest", "FEE_INTEREST", "#991b1b", True),
     DefaultCategorySpec("card_payment", "Card Payment", "CARD_PAYMENT", "#475467", False),
     DefaultCategorySpec("epp_adjustment", "EPP / Installment Adjustment", "EPP_ADJUSTMENT", "#64748b", False),
     DefaultCategorySpec("cashback_rewards", "Cashback & Rewards", "CASHBACK", "#0f766e", False),
-    DefaultCategorySpec("income", "Income & Payroll", "INCOME", "#15803d", False),
+    DefaultCategorySpec("income", "Income & Payroll", "INCOME", "#166534", False),
     DefaultCategorySpec("transfer", "Internal Transfer", "TRANSFER", "#525d68", False),
-    DefaultCategorySpec("uncategorized", "Uncategorized", "EXPENSE", "#94a3b8", True),
+    DefaultCategorySpec("uncategorized", "Uncategorized", "EXPENSE", "#64748b", True),
 )
 
 

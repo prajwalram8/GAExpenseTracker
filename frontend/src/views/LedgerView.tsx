@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import {
   buildLedgerExportCsvUrl,
   listCategories,
@@ -10,18 +10,26 @@ import type {
   EntryKind,
   LedgerListResponse,
   LedgerTransaction,
+  RuleDirection,
 } from '../api/types';
+import {
+  ENTRY_KIND_OPTIONS,
+  formatEntryKind,
+  formatMoney,
+  formatTimestamp,
+  getErrorMessage,
+  isZeroAmount,
+} from '../utils/format';
 
-const ENTRY_KIND_OPTIONS: EntryKind[] = [
-  'EXPENSE',
-  'REFUND',
-  'FEE_INTEREST',
-  'CARD_PAYMENT',
-  'EPP_ADJUSTMENT',
-  'CASHBACK',
-  'INCOME',
-  'TRANSFER',
-];
+export interface RulePrefillFromTransaction {
+  name: string;
+  pattern: string;
+  direction: RuleDirection;
+  bankFilter: string;
+  merchantNormalized: string;
+  categoryId: number | null;
+  entryKind: EntryKind;
+}
 
 interface LedgerViewProps {
   banks: string[];
@@ -29,7 +37,11 @@ interface LedgerViewProps {
   initialCategoryId?: number | null;
   initialUncategorizedOnly?: boolean;
   initialBank?: string;
-  onLedgerChanged: () => void;
+  initialSearch?: string;
+  initialDateFrom?: string;
+  initialDateTo?: string;
+  onLedgerMutated: () => void;
+  onCreateRuleFromTransaction: (prefill: RulePrefillFromTransaction) => void;
 }
 
 const PAGE_SIZE = 50;
@@ -40,71 +52,111 @@ export function LedgerView({
   initialCategoryId = null,
   initialUncategorizedOnly = false,
   initialBank = '',
-  onLedgerChanged,
+  initialSearch = '',
+  initialDateFrom = '',
+  initialDateTo = '',
+  onLedgerMutated,
+  onCreateRuleFromTransaction,
 }: LedgerViewProps) {
   const [bankFilter, setBankFilter] = useState(initialBank);
   const [categoryFilter, setCategoryFilter] = useState<string>(
     initialCategoryId ? String(initialCategoryId) : '',
   );
   const [entryKindFilter, setEntryKindFilter] = useState<string>('');
-  const [uncategorizedOnly, setUncategorizedOnly] = useState(
-    initialUncategorizedOnly,
-  );
-  const [dateFrom, setDateFrom] = useState('');
-  const [dateTo, setDateTo] = useState('');
-  const [search, setSearch] = useState('');
+  const [uncategorizedOnly, setUncategorizedOnly] = useState(initialUncategorizedOnly);
+  const [dateFrom, setDateFrom] = useState(initialDateFrom);
+  const [dateTo, setDateTo] = useState(initialDateTo);
+  const [searchInput, setSearchInput] = useState(initialSearch);
+  const [debouncedSearch, setDebouncedSearch] = useState(initialSearch);
   const [offset, setOffset] = useState(0);
 
   const [categories, setCategories] = useState<CategoryItem[]>([]);
   const [data, setData] = useState<LedgerListResponse | null>(null);
   const [loading, setLoading] = useState(false);
-  const [savingTxId, setSavingTxId] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<number | null>(null);
+
+  // Click-to-edit state for a single transaction row
+  const [editingTxId, setEditingTxId] = useState<number | null>(null);
+  const [editCategoryId, setEditCategoryId] = useState<string>('');
+  const [editEntryKind, setEditEntryKind] = useState<EntryKind>('EXPENSE');
+  const [savingTxId, setSavingTxId] = useState<number | null>(null);
+
+  const tableTopRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setCategoryFilter(initialCategoryId ? String(initialCategoryId) : '');
     setUncategorizedOnly(initialUncategorizedOnly);
     setBankFilter(initialBank);
+    setSearchInput(initialSearch);
+    setDebouncedSearch(initialSearch);
+    setDateFrom(initialDateFrom);
+    setDateTo(initialDateTo);
     setOffset(0);
-  }, [initialCategoryId, initialUncategorizedOnly, initialBank]);
+  }, [
+    initialCategoryId,
+    initialUncategorizedOnly,
+    initialBank,
+    initialSearch,
+    initialDateFrom,
+    initialDateTo,
+  ]);
+
+  // 250ms search debounce so typing never triggers a request per keystroke.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(searchInput);
+      setOffset(0);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
 
   useEffect(() => {
+    let active = true;
     listCategories()
-      .then(setCategories)
-      .catch(() => {});
+      .then((cats) => {
+        if (active) setCategories(cats);
+      })
+      .catch((err) => {
+        if (active) setErrorMsg(getErrorMessage(err, 'Failed to load categories.'));
+      });
+    return () => {
+      active = false;
+    };
   }, [refreshToken]);
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     setLoading(true);
     setErrorMsg(null);
 
-    listLedgerTransactions({
-      bank_name: bankFilter || undefined,
-      category_id: categoryFilter ? Number(categoryFilter) : undefined,
-      entry_kind: (entryKindFilter || undefined) as EntryKind | undefined,
-      uncategorized_only: uncategorizedOnly || undefined,
-      date_from: dateFrom || undefined,
-      date_to: dateTo || undefined,
-      search: search.trim() || undefined,
-      limit: PAGE_SIZE,
-      offset,
-    })
+    listLedgerTransactions(
+      {
+        bank_name: bankFilter || undefined,
+        category_id: categoryFilter ? Number(categoryFilter) : undefined,
+        entry_kind: (entryKindFilter || undefined) as EntryKind | undefined,
+        uncategorized_only: uncategorizedOnly || undefined,
+        date_from: dateFrom || undefined,
+        date_to: dateTo || undefined,
+        search: debouncedSearch.trim() || undefined,
+        limit: PAGE_SIZE,
+        offset,
+      },
+      controller.signal,
+    )
       .then((res) => {
-        if (!cancelled) setData(res);
+        setData(res);
       })
       .catch((err) => {
-        if (!cancelled) {
-          setErrorMsg(err instanceof Error ? err.message : 'Failed to query ledger.');
-        }
+        if (controller.signal.aborted) return;
+        setErrorMsg(getErrorMessage(err, 'Failed to load approved ledger.'));
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [
     bankFilter,
@@ -113,43 +165,42 @@ export function LedgerView({
     uncategorizedOnly,
     dateFrom,
     dateTo,
-    search,
+    debouncedSearch,
     offset,
     refreshToken,
   ]);
 
-  async function handleCategoryChange(txn: LedgerTransaction, newCatId: number) {
-    setSavingTxId(txn.id);
+  function openRowEditor(txn: LedgerTransaction) {
+    setEditingTxId(txn.id);
+    setEditCategoryId(txn.category_id !== null ? String(txn.category_id) : '');
+    setEditEntryKind(txn.entry_kind);
     setErrorMsg(null);
-    const cat = categories.find((c) => c.id === newCatId);
-    try {
-      const updated = await overrideTransactionCategory(txn.id, {
-        category_id: newCatId,
-        entry_kind: cat ? cat.default_entry_kind : txn.entry_kind,
-      });
-      setData((prev) =>
-        prev
-          ? {
-              ...prev,
-              items: prev.items.map((item) => (item.id === txn.id ? updated : item)),
-            }
-          : prev,
-      );
-      onLedgerChanged();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to override category.');
-    } finally {
-      setSavingTxId(null);
-    }
   }
 
-  async function handleEntryKindChange(txn: LedgerTransaction, newKind: EntryKind) {
+  function handleDraftCategorySelect(txn: LedgerTransaction, rawVal: string) {
+    setEditCategoryId(rawVal);
+    if (!rawVal) return;
+    const cat = categories.find((c) => c.id === Number(rawVal));
+    if (!cat) return;
+    // Preserve REFUND kind when recategorizing a credit transaction into an EXPENSE category.
+    const isCredit = txn.credit_minor > 0 && txn.debit_minor === 0;
+    if (isCredit && cat.default_entry_kind === 'EXPENSE' && editEntryKind === 'REFUND') {
+      return;
+    }
+    setEditEntryKind(cat.default_entry_kind);
+  }
+
+  async function saveRowOverride(txn: LedgerTransaction) {
+    if (!editCategoryId) {
+      setErrorMsg('Select a category before saving.');
+      return;
+    }
     setSavingTxId(txn.id);
     setErrorMsg(null);
     try {
       const updated = await overrideTransactionCategory(txn.id, {
-        category_id: txn.category_id ?? undefined,
-        entry_kind: newKind,
+        category_id: Number(editCategoryId),
+        entry_kind: editEntryKind,
       });
       setData((prev) =>
         prev
@@ -159,9 +210,10 @@ export function LedgerView({
             }
           : prev,
       );
-      onLedgerChanged();
+      setEditingTxId(null);
+      onLedgerMutated();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to update entry kind.');
+      setErrorMsg(getErrorMessage(err, 'Failed to save category change.'));
     } finally {
       setSavingTxId(null);
     }
@@ -182,13 +234,43 @@ export function LedgerView({
             }
           : prev,
       );
-      onLedgerChanged();
+      setEditingTxId(null);
+      onLedgerMutated();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to reset to auto-rule.');
+      setErrorMsg(getErrorMessage(err, 'Failed to reset transaction to auto-rule.'));
     } finally {
       setSavingTxId(null);
     }
   }
+
+  function triggerCreateRule(txn: LedgerTransaction) {
+    const cleanMerchant = (txn.merchant_normalized || txn.description).trim();
+    const isCredit = txn.credit_minor > 0 && txn.debit_minor === 0;
+    onCreateRuleFromTransaction({
+      name: cleanMerchant.slice(0, 60),
+      pattern: cleanMerchant.toLowerCase(),
+      direction: isCredit ? 'credit' : 'debit',
+      bankFilter: txn.bank_name ?? '',
+      merchantNormalized: cleanMerchant.slice(0, 60),
+      categoryId: txn.category_id,
+      entryKind: txn.entry_kind,
+    });
+  }
+
+  const totalCount = data?.total_count ?? 0;
+  const pageNum = Math.floor(offset / PAGE_SIZE) + 1;
+  const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
+  const hasPrev = offset > 0;
+  const hasNext = offset + PAGE_SIZE < totalCount;
+  const hasActiveFilters = Boolean(
+    bankFilter ||
+      categoryFilter ||
+      entryKindFilter ||
+      uncategorizedOnly ||
+      dateFrom ||
+      dateTo ||
+      searchInput,
+  );
 
   const exportUrl = buildLedgerExportCsvUrl({
     bank_name: bankFilter || undefined,
@@ -197,21 +279,22 @@ export function LedgerView({
     uncategorized_only: uncategorizedOnly || undefined,
     date_from: dateFrom || undefined,
     date_to: dateTo || undefined,
-    search: search.trim() || undefined,
+    search: debouncedSearch.trim() || undefined,
   });
 
-  const totalCount = data?.total_count ?? 0;
-  const hasPrev = offset > 0;
-  const hasNext = offset + PAGE_SIZE < totalCount;
+  function changePage(nextOffset: number) {
+    setOffset(nextOffset);
+    tableTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
 
   return (
-    <div className="stack-gap">
+    <div ref={tableTopRef}>
       <div className="page-header">
         <div>
           <h1 className="page-title">Approved Transaction Ledger</h1>
           <p className="page-lead">
-            Committed transactions with deterministic categories, manual override
-            protection, exact minor-unit totals, and PDF provenance.
+            Verified transactions from your approved statements. Click any category pill
+            to override it, or turn any row into a reusable rule.
           </p>
         </div>
         <a
@@ -225,99 +308,132 @@ export function LedgerView({
         </a>
       </div>
 
-      <section className="surface surface-pad">
-        <div className="toolbar">
-          <input
-            id="ledger-search"
-            type="search"
-            className="input"
-            style={{ minWidth: 200, flex: 1 }}
-            placeholder="Search merchant, description, or reference…"
-            value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setOffset(0);
-            }}
-          />
-          <select
-            id="ledger-bank-filter"
-            className="select"
-            value={bankFilter}
-            onChange={(e) => {
-              setBankFilter(e.target.value);
-              setOffset(0);
-            }}
-          >
-            <option value="">All Banks</option>
-            {banks.map((b) => (
-              <option key={b} value={b}>
-                {b}
-              </option>
-            ))}
-          </select>
-          <select
-            id="ledger-category-filter"
-            className="select"
-            value={categoryFilter}
-            onChange={(e) => {
-              setCategoryFilter(e.target.value);
-              setUncategorizedOnly(false);
-              setOffset(0);
-            }}
-          >
-            <option value="">All Categories</option>
-            {categories.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
-            ))}
-          </select>
-          <select
-            id="ledger-kind-filter"
-            className="select mono"
-            value={entryKindFilter}
-            onChange={(e) => {
-              setEntryKindFilter(e.target.value);
-              setOffset(0);
-            }}
-          >
-            <option value="">All Entry Kinds</option>
-            {ENTRY_KIND_OPTIONS.map((k) => (
-              <option key={k} value={k}>
-                {k}
-              </option>
-            ))}
-          </select>
-          <input
-            id="ledger-date-from"
-            type="date"
-            className="input mono"
-            value={dateFrom}
-            onChange={(e) => {
-              setDateFrom(e.target.value);
-              setOffset(0);
-            }}
-          />
-          <input
-            id="ledger-date-to"
-            type="date"
-            className="input mono"
-            value={dateTo}
-            onChange={(e) => {
-              setDateTo(e.target.value);
-              setOffset(0);
-            }}
-          />
-          {(bankFilter ||
-            categoryFilter ||
-            entryKindFilter ||
-            uncategorizedOnly ||
-            dateFrom ||
-            dateTo ||
-            search) && (
+      <div className="surface surface-pad">
+        {/* Labeled Filter Bar */}
+        <div className="toolbar" style={{ alignItems: 'flex-end' }}>
+          <div className="field-group" style={{ flex: '1 1 210px' }}>
+            <label htmlFor="ledger-search" className="field-label">
+              Search
+            </label>
+            <input
+              id="ledger-search"
+              type="search"
+              className="input"
+              placeholder="Merchant, description, or reference…"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+            />
+          </div>
+
+          <div className="field-group">
+            <label htmlFor="ledger-bank-filter" className="field-label">
+              Bank / Card
+            </label>
+            <select
+              id="ledger-bank-filter"
+              className="select"
+              value={bankFilter}
+              onChange={(e) => {
+                setBankFilter(e.target.value);
+                setOffset(0);
+              }}
+            >
+              <option value="">All Banks</option>
+              {banks.map((b) => (
+                <option key={b} value={b}>
+                  {b}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="field-group">
+            <label htmlFor="ledger-category-filter" className="field-label">
+              Category
+            </label>
+            <select
+              id="ledger-category-filter"
+              className="select"
+              value={uncategorizedOnly ? '__UNCAT__' : categoryFilter}
+              onChange={(e) => {
+                const v = e.target.value;
+                if (v === '__UNCAT__') {
+                  setUncategorizedOnly(true);
+                  setCategoryFilter('');
+                } else {
+                  setUncategorizedOnly(false);
+                  setCategoryFilter(v);
+                }
+                setOffset(0);
+              }}
+            >
+              <option value="">All Categories</option>
+              <option value="__UNCAT__">Uncategorized Only</option>
+              {categories.map((c) => (
+                <option key={c.id} value={String(c.id)}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="field-group">
+            <label htmlFor="ledger-kind-filter" className="field-label">
+              Type
+            </label>
+            <select
+              id="ledger-kind-filter"
+              className="select"
+              value={entryKindFilter}
+              onChange={(e) => {
+                setEntryKindFilter(e.target.value);
+                setOffset(0);
+              }}
+            >
+              <option value="">All Types</option>
+              {ENTRY_KIND_OPTIONS.map((k) => (
+                <option key={k} value={k}>
+                  {formatEntryKind(k)}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="field-group">
+            <label htmlFor="ledger-date-from" className="field-label">
+              From
+            </label>
+            <input
+              id="ledger-date-from"
+              type="date"
+              className="input mono"
+              value={dateFrom}
+              onChange={(e) => {
+                setDateFrom(e.target.value);
+                setOffset(0);
+              }}
+            />
+          </div>
+
+          <div className="field-group">
+            <label htmlFor="ledger-date-to" className="field-label">
+              To
+            </label>
+            <input
+              id="ledger-date-to"
+              type="date"
+              className="input mono"
+              value={dateTo}
+              onChange={(e) => {
+                setDateTo(e.target.value);
+                setOffset(0);
+              }}
+            />
+          </div>
+
+          {hasActiveFilters && (
             <button
               type="button"
-              id="ledger-reset-filters"
               className="btn btn-sm"
               onClick={() => {
                 setBankFilter('');
@@ -326,183 +442,306 @@ export function LedgerView({
                 setUncategorizedOnly(false);
                 setDateFrom('');
                 setDateTo('');
-                setSearch('');
+                setSearchInput('');
+                setDebouncedSearch('');
                 setOffset(0);
               }}
             >
-              Reset
+              Clear Filters
             </button>
           )}
         </div>
 
-        {uncategorizedOnly && (
-          <div
-            style={{
-              marginBottom: 12,
-              fontSize: 12,
-              color: 'var(--status-flag-fg)',
-            }}
-          >
-            Showing <strong>Uncategorized</strong> rows only.
-          </div>
-        )}
-
+        {/* Summary Cards: Real Spend, Card Payments & Refunds separated cleanly */}
         {data && (
-          <div className="recon-grid">
-            <div className="recon-cell">
-              <div className="recon-label">Committed Rows</div>
-              <div className="recon-value">{data.total_count}</div>
+          <div className="recon-strip" style={{ marginBottom: 14 }}>
+            <div className="recon-card">
+              <span className="recon-label">Matching Rows</span>
+              <span className="recon-val mono">{data.total_count}</span>
             </div>
-            <div className="recon-cell">
-              <div className="recon-label">Total Debits</div>
-              <div className="recon-value amt-debit">{data.total_debits}</div>
+            <div className="recon-card">
+              <span
+                className="recon-label"
+                title="Expenses + Fees & Interest minus Refunds (excludes card bill payments and installment transfers)"
+              >
+                Real Spend
+              </span>
+              <span className="recon-val mono amount-debit">
+                {!isZeroAmount(data.real_spend)
+                  ? formatMoney(data.real_spend, { sign: 'debit' })
+                  : '0.00'}
+              </span>
             </div>
-            <div className="recon-cell">
-              <div className="recon-label">Total Credits</div>
-              <div className="recon-value amt-credit">{data.total_credits}</div>
+            <div className="recon-card">
+              <span
+                className="recon-label"
+                title="Credit card bill payments kept separate from spending"
+              >
+                Card Payments
+              </span>
+              <span className="recon-val mono">
+                {formatMoney(data.card_payments)}
+              </span>
             </div>
-            <div className="recon-cell">
-              <div className="recon-label">Net Signed</div>
-              <div className="recon-value">{data.net_amount}</div>
+            <div className="recon-card">
+              <span
+                className="recon-label"
+                title="Merchant refunds, cashback redemptions, and income credits"
+              >
+                Refunds &amp; Credits
+              </span>
+              <span
+                className={`recon-val mono${!isZeroAmount(data.refunds_credits) ? ' amount-credit' : ''}`}
+              >
+                {!isZeroAmount(data.refunds_credits)
+                  ? formatMoney(data.refunds_credits, { sign: 'credit' })
+                  : '0.00'}
+              </span>
             </div>
           </div>
         )}
 
-        {errorMsg && <div className="error-banner">{errorMsg}</div>}
+        {errorMsg && (
+          <div className="error-banner" role="alert">
+            {errorMsg}
+          </div>
+        )}
 
-        {loading && <div className="empty-state">Loading approved transactions…</div>}
+        {loading && !data && (
+          <div className="stack-gap" aria-busy="true" aria-label="Loading ledger">
+            <div className="skeleton-block" style={{ height: 220 }} />
+          </div>
+        )}
 
-        {!loading && data && data.items.length === 0 && (
+        {data && data.items.length === 0 && (
           <div className="empty-state">
-            No approved transactions match these filters.
+            {hasActiveFilters
+              ? 'No approved transactions match your current filters.'
+              : 'No approved transactions yet. Approve a staged statement in Staging Review to populate your ledger.'}
           </div>
         )}
 
-        {!loading && data && data.items.length > 0 && (
-          <>
+        {data && data.items.length > 0 && (
+          <div className={loading ? 'busy-fade' : undefined}>
             <div className="table-wrap">
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th>Txn Date</th>
-                    <th>Bank</th>
-                    <th>Merchant / Description</th>
-                    <th>Category</th>
-                    <th>Kind</th>
-                    <th className="num">Debit</th>
-                    <th className="num">Credit</th>
-                    <th>Curr</th>
-                    <th>Source</th>
+                    <th scope="col">Date</th>
+                    <th scope="col">Bank</th>
+                    <th scope="col" style={{ minWidth: 230 }}>
+                      Merchant / Description
+                    </th>
+                    <th scope="col">Category</th>
+                    <th scope="col" className="num">
+                      Debit
+                    </th>
+                    <th scope="col" className="num">
+                      Credit
+                    </th>
+                    <th scope="col">Curr</th>
+                    <th scope="col">Source</th>
+                    <th scope="col" className="sticky-actions-col">
+                      Rule
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
                   {data.items.map((txn) => {
-                    const isOpen = expandedId === txn.id;
+                    const isExpanded = expandedId === txn.id;
+                    const isEditing = editingTxId === txn.id;
+                    const isSaving = savingTxId === txn.id;
+                    const showKindTag = txn.entry_kind !== 'EXPENSE';
+
                     return (
                       <Fragment key={txn.id}>
                         <tr>
-                          <td className="mono">{txn.transaction_date}</td>
-                          <td>{txn.bank_name ?? '—'}</td>
+                          <td className="mono cell-nowrap">{txn.transaction_date}</td>
+                          <td className="cell-nowrap">{txn.bank_name ?? 'Unknown'}</td>
                           <td>
-                            <strong>{txn.merchant_normalized ?? txn.description}</strong>
+                            <div style={{ fontWeight: 600 }}>
+                              {txn.merchant_normalized || txn.description}
+                            </div>
                             {txn.merchant_normalized &&
-                              txn.merchant_normalized !== txn.description && (
-                                <div style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                              txn.merchant_normalized.toLowerCase() !==
+                                txn.description.toLowerCase() && (
+                                <div
+                                  style={{
+                                    fontSize: 11.5,
+                                    color: 'var(--ink-muted)',
+                                    marginTop: 1,
+                                  }}
+                                >
                                   {txn.description}
                                 </div>
                               )}
                           </td>
                           <td>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                              <span
-                                className="cat-dot"
-                                style={{ backgroundColor: txn.category_color }}
-                              />
-                              <select
-                                className="select input-sm"
-                                disabled={savingTxId === txn.id}
-                                value={txn.category_id ?? ''}
-                                onChange={(e) =>
-                                  void handleCategoryChange(txn, Number(e.target.value))
-                                }
-                              >
-                                {categories.map((c) => (
-                                  <option key={c.id} value={c.id}>
-                                    {c.name}
-                                  </option>
-                                ))}
-                              </select>
-                              {txn.is_manual_override && (
+                            {isEditing ? (
+                              <div className="inline-editor-box">
+                                <select
+                                  className="select input-sm"
+                                  aria-label={`Category for ${txn.merchant_normalized || txn.description}`}
+                                  disabled={isSaving}
+                                  value={editCategoryId}
+                                  onChange={(e) =>
+                                    handleDraftCategorySelect(txn, e.target.value)
+                                  }
+                                >
+                                  <option value="">Uncategorized</option>
+                                  {categories.map((c) => (
+                                    <option key={c.id} value={String(c.id)}>
+                                      {c.name}
+                                    </option>
+                                  ))}
+                                </select>
+                                <select
+                                  className="select input-sm"
+                                  aria-label={`Transaction type for ${txn.merchant_normalized || txn.description}`}
+                                  disabled={isSaving}
+                                  value={editEntryKind}
+                                  onChange={(e) =>
+                                    setEditEntryKind(e.target.value as EntryKind)
+                                  }
+                                >
+                                  {ENTRY_KIND_OPTIONS.map((k) => (
+                                    <option key={k} value={k}>
+                                      {formatEntryKind(k)}
+                                    </option>
+                                  ))}
+                                </select>
                                 <button
                                   type="button"
-                                  className="btn btn-ghost btn-sm"
-                                  title="Manual override protected from re-apply. Click to reset to auto-rule."
-                                  onClick={() => void handleResetToRule(txn)}
+                                  className="btn btn-sm btn-primary"
+                                  disabled={isSaving}
+                                  onClick={() => void saveRowOverride(txn)}
                                 >
-                                  Manual ↺
+                                  Save
                                 </button>
-                              )}
-                            </div>
+                                {txn.is_manual_override && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    disabled={isSaving}
+                                    onClick={() => void handleResetToRule(txn)}
+                                    title="Clear manual override and re-run categorization rules"
+                                  >
+                                    Reset to Auto
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  onClick={() => setEditingTxId(null)}
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  flexWrap: 'wrap',
+                                  gap: 6,
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  className="category-pill-btn"
+                                  onClick={() => openRowEditor(txn)}
+                                  title="Click to change category or transaction type"
+                                >
+                                  <span
+                                    className="cat-dot"
+                                    style={{ background: txn.category_color }}
+                                  />
+                                  <span>{txn.category_name}</span>
+                                </button>
+                                {showKindTag && (
+                                  <span
+                                    className="badge badge-neutral"
+                                    title={`Transaction type: ${formatEntryKind(txn.entry_kind)}`}
+                                  >
+                                    {formatEntryKind(txn.entry_kind)}
+                                  </span>
+                                )}
+                                {txn.is_manual_override && (
+                                  <span
+                                    className="badge badge-flag"
+                                    title="Manually overridden — protected when rules are re-applied"
+                                  >
+                                    Manual
+                                  </span>
+                                )}
+                              </div>
+                            )}
                           </td>
-                          <td>
-                            <select
-                              className="select input-sm mono"
-                              disabled={savingTxId === txn.id}
-                              value={txn.entry_kind}
-                              onChange={(e) =>
-                                void handleEntryKindChange(
-                                  txn,
-                                  e.target.value as EntryKind,
-                                )
-                              }
-                            >
-                              {ENTRY_KIND_OPTIONS.map((k) => (
-                                <option key={k} value={k}>
-                                  {k}
-                                </option>
-                              ))}
-                            </select>
+                          <td className="num mono cell-nowrap amount-debit">
+                            {txn.debit_minor > 0
+                              ? formatMoney(txn.debit, { sign: 'debit' })
+                              : '—'}
                           </td>
-                          <td
-                            className={`num${txn.debit_minor > 0 ? ' amt-debit' : ''}`}
-                          >
-                            {txn.debit_minor > 0 ? txn.debit : '—'}
+                          <td className="num mono cell-nowrap amount-credit">
+                            {txn.credit_minor > 0
+                              ? formatMoney(txn.credit, { sign: 'credit' })
+                              : '—'}
                           </td>
-                          <td
-                            className={`num${txn.credit_minor > 0 ? ' amt-credit' : ''}`}
-                          >
-                            {txn.credit_minor > 0 ? txn.credit : '—'}
-                          </td>
-                          <td className="mono">{txn.currency}</td>
-                          <td>
+                          <td className="mono cell-nowrap">{txn.currency}</td>
+                          <td className="cell-nowrap">
                             <button
                               type="button"
-                              className="btn btn-ghost btn-sm mono"
-                              onClick={() => setExpandedId(isOpen ? null : txn.id)}
+                              className="btn btn-sm btn-ghost mono"
+                              aria-expanded={isExpanded}
+                              onClick={() => setExpandedId(isExpanded ? null : txn.id)}
+                              title="Inspect original PDF line & provenance"
                             >
                               S{txn.statement_id}·P{txn.page_number}·R{txn.source_row_index}
                             </button>
                           </td>
+                          <td className="sticky-actions-col">
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              onClick={() => triggerCreateRule(txn)}
+                              title={`Create a categorization rule from "${txn.merchant_normalized || txn.description}"`}
+                            >
+                              + Rule
+                            </button>
+                          </td>
                         </tr>
-                        {isOpen && (
+
+                        {isExpanded && (
                           <tr className="provenance-row">
                             <td colSpan={9}>
-                              <div
-                                style={{
-                                  fontSize: 12,
-                                  color: 'var(--ink-secondary)',
-                                }}
-                              >
-                                Approved at <span className="mono">{txn.approved_at}</span> ·
-                                Post Date{' '}
-                                <span className="mono">{txn.post_date ?? '—'}</span> · Ref{' '}
-                                <span className="mono">{txn.reference ?? '—'}</span> ·
-                                Account{' '}
-                                <span className="mono">
-                                  {txn.account_number_masked ?? '—'}
-                                </span>
+                              <div className="provenance-box">
+                                <div className="provenance-meta">
+                                  <span>
+                                    <strong>Statement:</strong> #{txn.statement_id}
+                                  </span>
+                                  <span>
+                                    <strong>Page:</strong> {txn.page_number}
+                                  </span>
+                                  <span>
+                                    <strong>Row:</strong> {txn.source_row_index}
+                                  </span>
+                                  <span>
+                                    <strong>Type:</strong> {formatEntryKind(txn.entry_kind)}
+                                  </span>
+                                  <span>
+                                    <strong>Rule:</strong>{' '}
+                                    {txn.is_manual_override
+                                      ? 'Manual override'
+                                      : txn.matched_rule_id
+                                        ? `Rule #${txn.matched_rule_id}`
+                                        : 'Fallback'}
+                                  </span>
+                                  <span>
+                                    <strong>Approved:</strong> {formatTimestamp(txn.approved_at)}
+                                  </span>
+                                </div>
+                                <div className="provenance-raw">{txn.raw_text_line}</div>
                               </div>
-                              <pre className="raw-line-pre">{txn.raw_text_line}</pre>
                             </td>
                           </tr>
                         )}
@@ -513,44 +752,44 @@ export function LedgerView({
               </table>
             </div>
 
-            {totalCount > PAGE_SIZE && (
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  marginTop: 12,
-                  fontSize: 12,
-                  color: 'var(--ink-secondary)',
-                }}
-              >
-                <span>
-                  Showing {offset + 1}–{Math.min(offset + PAGE_SIZE, totalCount)} of{' '}
-                  {totalCount}
-                </span>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={!hasPrev}
-                    onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
-                  >
-                    Previous
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={!hasNext}
-                    onClick={() => setOffset(offset + PAGE_SIZE)}
-                  >
-                    Next
-                  </button>
-                </div>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 8,
+                marginTop: 14,
+                fontSize: 12.5,
+                color: 'var(--ink-secondary)',
+              }}
+            >
+              <span>
+                Showing {offset + 1}–{Math.min(offset + data.items.length, totalCount)} of{' '}
+                {totalCount} · Page {pageNum} of {totalPages}
+              </span>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={!hasPrev}
+                  onClick={() => changePage(Math.max(0, offset - PAGE_SIZE))}
+                >
+                  &larr; Previous
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={!hasNext}
+                  onClick={() => changePage(offset + PAGE_SIZE)}
+                >
+                  Next &rarr;
+                </button>
               </div>
-            )}
-          </>
+            </div>
+          </div>
         )}
-      </section>
+      </div>
     </div>
   );
 }

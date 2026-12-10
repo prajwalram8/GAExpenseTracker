@@ -44,4 +44,7 @@ def list_ledger_transactions(
         total_debits=_fmt_dec(result["total_debits"]),
         total_credits=_fmt_dec(result["total_credits"]),
         net_amount=_fmt_dec(result["net_amount"]),
+        real_spend=_fmt_dec(result["real_spend"]),
+        card_payments=_fmt_dec(result["card_payments"]),
+        refunds_credits=_fmt_dec(result["refunds_credits"]),
     )

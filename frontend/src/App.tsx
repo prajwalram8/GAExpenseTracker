@@ -5,26 +5,103 @@ import {
   listStatements,
 } from './api/client';
 import type { CoverageMatrixResponse, StatementSummary } from './api/types';
-import { InsightsView } from './views/InsightsView';
-import { LedgerView } from './views/LedgerView';
+import { InsightsView, type LedgerDrillOptions } from './views/InsightsView';
+import { LedgerView, type RulePrefillFromTransaction } from './views/LedgerView';
 import { RulesView } from './views/RulesView';
 import { StagingReviewView } from './views/StagingReviewView';
-import { UploadView } from './views/UploadView';
+import { type UploadQueueEntry, UploadView } from './views/UploadView';
 
 type ActiveTab = 'insights' | 'upload' | 'staging' | 'ledger' | 'rules';
 
+const VALID_TABS: readonly ActiveTab[] = [
+  'insights',
+  'upload',
+  'staging',
+  'ledger',
+  'rules',
+];
+
+function readUrlState(): { tab: ActiveTab; stmtId: number | null } {
+  const params = new URLSearchParams(window.location.search);
+  const rawTab = params.get('tab') as ActiveTab | null;
+  const tab: ActiveTab =
+    rawTab && VALID_TABS.includes(rawTab) ? rawTab : 'insights';
+  const rawStmt = params.get('stmt');
+  const parsedStmt = rawStmt ? Number(rawStmt) : NaN;
+  const stmtId = Number.isInteger(parsedStmt) && parsedStmt > 0 ? parsedStmt : null;
+  return { tab, stmtId };
+}
+
+function writeUrlState(tab: ActiveTab, stmtId: number | null, replace = false) {
+  const params = new URLSearchParams(window.location.search);
+  params.set('tab', tab);
+  if (tab === 'staging' && stmtId !== null) {
+    params.set('stmt', String(stmtId));
+  } else {
+    params.delete('stmt');
+  }
+  const nextUrl = `${window.location.pathname}?${params.toString()}`;
+  if (replace) {
+    window.history.replaceState(null, '', nextUrl);
+  } else {
+    window.history.pushState(null, '', nextUrl);
+  }
+}
+
 export function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('insights');
+  const initial = readUrlState();
+  const [activeTab, setActiveTabState] = useState<ActiveTab>(initial.tab);
+  const [selectedStatementId, setSelectedStatementIdState] = useState<number | null>(
+    initial.stmtId,
+  );
   const [health, setHealth] = useState<'checking' | 'ok' | 'err'>('checking');
   const [statements, setStatements] = useState<StatementSummary[]>([]);
   const [coverage, setCoverage] = useState<CoverageMatrixResponse | null>(null);
-  const [selectedStatementId, setSelectedStatementId] = useState<number | null>(null);
-  const [refreshToken, setRefreshToken] = useState(0);
+
+  // Separate refresh tokens so inline Ledger edits never unmount/flash the Ledger table.
+  const [insightsRefreshToken, setInsightsRefreshToken] = useState(0);
+  const [ledgerRefreshToken, setLedgerRefreshToken] = useState(0);
+
+  // Lifted Upload queue persists across tab switches.
+  const [uploadQueue, setUploadQueue] = useState<UploadQueueEntry[]>([]);
 
   // Drill-down filter state when jumping from Insights -> Approved Ledger
-  const [ledgerDrillCategoryId, setLedgerDrillCategoryId] = useState<number | null>(null);
-  const [ledgerDrillUncat, setLedgerDrillUncat] = useState(false);
-  const [ledgerDrillBank, setLedgerDrillBank] = useState('');
+  const [ledgerDrill, setLedgerDrill] = useState<LedgerDrillOptions>({});
+
+  // Pre-fill state when jumping from Ledger -> Rules ("+ Rule")
+  const [rulePrefill, setRulePrefill] = useState<RulePrefillFromTransaction | null>(null);
+
+  const navigateTab = useCallback(
+    (nextTab: ActiveTab, nextStmtId?: number | null) => {
+      const resolvedStmt = nextStmtId !== undefined ? nextStmtId : selectedStatementId;
+      setActiveTabState(nextTab);
+      if (nextStmtId !== undefined) {
+        setSelectedStatementIdState(nextStmtId);
+      }
+      writeUrlState(nextTab, resolvedStmt);
+    },
+    [selectedStatementId],
+  );
+
+  const selectStatement = useCallback(
+    (id: number | null) => {
+      setSelectedStatementIdState(id);
+      if (activeTab === 'staging') {
+        writeUrlState('staging', id, true);
+      }
+    },
+    [activeTab],
+  );
+
+  useEffect(() => {
+    const onPopState = () => {
+      const next = readUrlState();
+      setActiveTabState(next.tab);
+      setSelectedStatementIdState(next.stmtId);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -34,9 +111,11 @@ export function App() {
       ]);
       setStatements(stmts);
       setCoverage(cov);
-      setRefreshToken((n) => n + 1);
+      setHealth('ok');
+      setInsightsRefreshToken((n) => n + 1);
+      setLedgerRefreshToken((n) => n + 1);
     } catch {
-      // Health indicator surfaces connectivity issues cleanly.
+      setHealth('err');
     }
   }, []);
 
@@ -56,19 +135,17 @@ export function App() {
   ).sort();
 
   function openInStaging(statementId: number) {
-    setSelectedStatementId(statementId);
-    setActiveTab('staging');
+    navigateTab('staging', statementId);
   }
 
-  function drillToLedger(opts: {
-    categoryId?: number | null;
-    uncategorizedOnly?: boolean;
-    bankName?: string;
-  }) {
-    setLedgerDrillCategoryId(opts.categoryId ?? null);
-    setLedgerDrillUncat(Boolean(opts.uncategorizedOnly));
-    setLedgerDrillBank(opts.bankName ?? '');
-    setActiveTab('ledger');
+  function drillToLedger(opts: LedgerDrillOptions) {
+    setLedgerDrill(opts);
+    navigateTab('ledger');
+  }
+
+  function handleCreateRuleFromTransaction(prefill: RulePrefillFromTransaction) {
+    setRulePrefill(prefill);
+    navigateTab('rules');
   }
 
   return (
@@ -85,7 +162,8 @@ export function App() {
               type="button"
               id="nav-tab-insights"
               className={`nav-tab${activeTab === 'insights' ? ' active' : ''}`}
-              onClick={() => setActiveTab('insights')}
+              aria-current={activeTab === 'insights' ? 'page' : undefined}
+              onClick={() => navigateTab('insights')}
             >
               Insights
             </button>
@@ -93,7 +171,8 @@ export function App() {
               type="button"
               id="nav-tab-upload"
               className={`nav-tab${activeTab === 'upload' ? ' active' : ''}`}
-              onClick={() => setActiveTab('upload')}
+              aria-current={activeTab === 'upload' ? 'page' : undefined}
+              onClick={() => navigateTab('upload')}
             >
               Upload &amp; Coverage
             </button>
@@ -101,12 +180,26 @@ export function App() {
               type="button"
               id="nav-tab-staging"
               className={`nav-tab${activeTab === 'staging' ? ' active' : ''}`}
-              onClick={() => setActiveTab('staging')}
+              aria-current={activeTab === 'staging' ? 'page' : undefined}
+              onClick={() => navigateTab('staging')}
             >
               Staging Review
               {pendingCount > 0 && (
-                <span className={`count-pill${flaggedPendingCount > 0 ? ' warn' : ''}`}>
+                <span
+                  className={`count-pill${flaggedPendingCount > 0 ? ' warn' : ''}`}
+                  aria-label={
+                    flaggedPendingCount > 0
+                      ? `${pendingCount} pending, ${flaggedPendingCount} flagged for review`
+                      : `${pendingCount} pending review`
+                  }
+                  title={
+                    flaggedPendingCount > 0
+                      ? `${pendingCount} pending (${flaggedPendingCount} with balance discrepancies)`
+                      : `${pendingCount} pending approval`
+                  }
+                >
                   {pendingCount}
+                  {flaggedPendingCount > 0 ? '!' : ''}
                 </span>
               )}
             </button>
@@ -114,11 +207,10 @@ export function App() {
               type="button"
               id="nav-tab-ledger"
               className={`nav-tab${activeTab === 'ledger' ? ' active' : ''}`}
+              aria-current={activeTab === 'ledger' ? 'page' : undefined}
               onClick={() => {
-                setLedgerDrillCategoryId(null);
-                setLedgerDrillUncat(false);
-                setLedgerDrillBank('');
-                setActiveTab('ledger');
+                setLedgerDrill({});
+                navigateTab('ledger');
               }}
             >
               Approved Ledger
@@ -127,13 +219,19 @@ export function App() {
               type="button"
               id="nav-tab-rules"
               className={`nav-tab${activeTab === 'rules' ? ' active' : ''}`}
-              onClick={() => setActiveTab('rules')}
+              aria-current={activeTab === 'rules' ? 'page' : undefined}
+              onClick={() => navigateTab('rules')}
             >
               Rules
             </button>
           </nav>
 
-          <div className="health-chip" title="Local FastAPI backend status">
+          <div
+            className="health-chip"
+            role="status"
+            aria-live="polite"
+            title="Local FastAPI backend connection status"
+          >
             <span
               className={`health-dot ${
                 health === 'ok' ? 'ok' : health === 'err' ? 'err' : ''
@@ -151,14 +249,17 @@ export function App() {
       <main className="main-container">
         {activeTab === 'insights' && (
           <InsightsView
-            refreshToken={refreshToken}
+            refreshToken={insightsRefreshToken}
             onDrillToLedger={drillToLedger}
+            onNavigateTab={(t) => navigateTab(t)}
           />
         )}
 
         {activeTab === 'upload' && (
           <UploadView
             coverage={coverage}
+            queue={uploadQueue}
+            setQueue={setUploadQueue}
             onIngestionComplete={() => void refreshAll()}
             onOpenStatement={openInStaging}
           />
@@ -168,25 +269,35 @@ export function App() {
           <StagingReviewView
             statements={statements}
             selectedStatementId={selectedStatementId}
-            onSelectStatement={setSelectedStatementId}
+            onSelectStatement={selectStatement}
             onDataChanged={() => void refreshAll()}
+            onOpenLedger={() => {
+              setLedgerDrill({});
+              navigateTab('ledger');
+            }}
           />
         )}
 
         {activeTab === 'ledger' && (
           <LedgerView
             banks={bankNames}
-            refreshToken={refreshToken}
-            initialCategoryId={ledgerDrillCategoryId}
-            initialUncategorizedOnly={ledgerDrillUncat}
-            initialBank={ledgerDrillBank}
-            onLedgerChanged={() => void refreshAll()}
+            refreshToken={ledgerRefreshToken}
+            initialCategoryId={ledgerDrill.categoryId ?? null}
+            initialUncategorizedOnly={Boolean(ledgerDrill.uncategorizedOnly)}
+            initialBank={ledgerDrill.bankName ?? ''}
+            initialSearch={ledgerDrill.search ?? ''}
+            initialDateFrom={ledgerDrill.dateFrom ?? ''}
+            initialDateTo={ledgerDrill.dateTo ?? ''}
+            onLedgerMutated={() => setInsightsRefreshToken((n) => n + 1)}
+            onCreateRuleFromTransaction={handleCreateRuleFromTransaction}
           />
         )}
 
         {activeTab === 'rules' && (
           <RulesView
             banks={bankNames}
+            prefill={rulePrefill}
+            onPrefillConsumed={() => setRulePrefill(null)}
             onRulesApplied={() => void refreshAll()}
           />
         )}
