@@ -1,0 +1,25 @@
+# Strict whitelist so VM home-directory artifacts and local data/secrets never enter Docker build context
+*
+
+!pyproject.toml
+!README.md
+!src/
+!src/**
+!scripts/
+!scripts/**
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/index.html
+!frontend/.oxlintrc.json
+!frontend/tsconfig.json
+!frontend/tsconfig.app.json
+!frontend/tsconfig.node.json
+!frontend/vite.config.ts
+!frontend/public/
+!frontend/public/**
+!frontend/src/
+!frontend/src/**
+
+**/__pycache__/
+**/*.py[cod]
+**/*.egg-info/

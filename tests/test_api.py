@@ -307,3 +307,78 @@ def test_coverage_matrix_and_delete_unapproved_statement(
     del_resp = api_client.delete(f"/api/statements/{target_id}")
     assert del_resp.status_code == 204
     assert api_client.get(f"/api/statements/{target_id}").status_code == 404
+
+
+def test_static_ui_serving_and_api_404_isolation(tmp_path: Path) -> None:
+    dist_dir = tmp_path / "dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    (dist_dir / "index.html").write_text("<!doctype html><html><body>LedgerGate UI</body></html>", encoding="utf-8")
+    (dist_dir / "favicon.svg").write_text("<svg>icon</svg>", encoding="utf-8")
+    (assets_dir / "app.js").write_text("console.log('ledgergate');", encoding="utf-8")
+
+    application = create_app(db_path=tmp_path / "static_ui.db", static_dir=dist_dir)
+    with TestClient(application) as client:
+        root_resp = client.get("/")
+        assert root_resp.status_code == 200
+        assert "LedgerGate UI" in root_resp.text
+
+        spa_resp = client.get("/staging/42")
+        assert spa_resp.status_code == 200
+        assert "LedgerGate UI" in spa_resp.text
+
+        js_resp = client.get("/assets/app.js")
+        assert js_resp.status_code == 200
+        assert "console.log('ledgergate')" in js_resp.text
+
+        icon_resp = client.get("/favicon.svg")
+        assert icon_resp.status_code == 200
+        assert "<svg>icon</svg>" in icon_resp.text
+
+        health_resp = client.get("/api/health")
+        assert health_resp.status_code == 200
+        assert health_resp.json() == {"status": "ok", "phase": "3"}
+
+        # Unknown /api/* routes must return JSON 404, never the SPA HTML fallback.
+        missing_api = client.get("/api/does-not-exist")
+        assert missing_api.status_code == 404
+        assert missing_api.headers["content-type"].startswith("application/json")
+
+        missing_root_api = client.get("/api")
+        assert missing_root_api.status_code == 404
+        assert missing_root_api.headers["content-type"].startswith("application/json")
+
+
+def test_backup_sqlite_script_creates_verified_wal_snapshot(tmp_path: Path) -> None:
+    import sqlite3
+    import subprocess
+    from parser.db import ExpenseTrackerDB
+
+    live_db = tmp_path / "live.db"
+    backup_dir = tmp_path / "backups"
+    with ExpenseTrackerDB(live_db) as db:
+        assert len(db.list_categories()) >= 16
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "backup_sqlite.sh"
+    proc = subprocess.run(
+        [str(script_path), str(live_db), str(backup_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Backup script failed: {proc.stderr}\n{proc.stdout}"
+    assert "Backup verified" in proc.stdout
+
+    backups = list(backup_dir.glob("expenses-*.db"))
+    assert len(backups) == 1
+    snap_path = backups[0]
+    assert (snap_path.stat().st_mode & 0o777) == 0o600
+
+    conn = sqlite3.connect(str(snap_path))
+    try:
+        assert conn.execute("PRAGMA integrity_check;").fetchone()[0] == "ok"
+        cat_count = conn.execute("SELECT COUNT(*) FROM categories;").fetchone()[0]
+        assert cat_count >= 16
+    finally:
+        conn.close()
+
