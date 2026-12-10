@@ -144,9 +144,6 @@ CREATE INDEX IF NOT EXISTS idx_transactions_statement_id
 CREATE INDEX IF NOT EXISTS idx_transactions_date
     ON transactions(transaction_date);
 
-CREATE INDEX IF NOT EXISTS idx_transactions_category
-    ON transactions(category_id);
-
 CREATE INDEX IF NOT EXISTS idx_rules_priority
     ON categorization_rules(priority, id);
 """
@@ -270,6 +267,9 @@ class ExpenseTrackerDB:
                 "CHECK (is_manual_override IN (0, 1))"
             )
 
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions(category_id)"
+        )
         self._seed_defaults_if_empty()
         self._conn.commit()
 

@@ -327,3 +327,87 @@ def test_manual_override_is_protected_from_reapply_rules(
     reset = temp_db.override_transaction_category(target["id"], reset_to_rule=True)
     assert reset["is_manual_override"] == 0
     assert reset["category_slug"] == "travel_airlines"
+
+
+def test_phase2_sqlite_database_upgrades_cleanly_to_phase3(tmp_path: Path) -> None:
+    """An existing Phase 2 SQLite DB (without Phase 3 columns) must migrate cleanly on init_schema()."""
+    import sqlite3
+
+    db_path = tmp_path / "legacy_phase2.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE statements (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_sha256 TEXT NOT NULL UNIQUE,
+            source_filename TEXT,
+            bank_name TEXT,
+            account_number_masked TEXT,
+            statement_type TEXT NOT NULL DEFAULT 'checking',
+            currency TEXT NOT NULL,
+            currency_minor_units INTEGER NOT NULL DEFAULT 2,
+            period_start TEXT NOT NULL,
+            period_end TEXT NOT NULL,
+            opening_balance_minor INTEGER NOT NULL,
+            closing_balance_minor INTEGER NOT NULL,
+            total_credits_minor INTEGER NOT NULL,
+            total_debits_minor INTEGER NOT NULL,
+            parser_name TEXT NOT NULL,
+            page_count INTEGER NOT NULL,
+            was_encrypted INTEGER NOT NULL DEFAULT 0,
+            reconciliation_status TEXT NOT NULL,
+            validation_errors_json TEXT NOT NULL DEFAULT '[]',
+            approval_status TEXT NOT NULL DEFAULT 'PENDING',
+            approved_at TEXT,
+            approval_note TEXT,
+            ingested_at TEXT NOT NULL
+        );
+        CREATE TABLE staging_transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            statement_id INTEGER NOT NULL,
+            transaction_date TEXT NOT NULL,
+            post_date TEXT,
+            description TEXT NOT NULL,
+            reference TEXT,
+            debit_minor INTEGER NOT NULL,
+            credit_minor INTEGER NOT NULL,
+            signed_amount_minor INTEGER NOT NULL,
+            running_balance_minor INTEGER,
+            page_number INTEGER NOT NULL,
+            source_row_index INTEGER NOT NULL,
+            raw_text_line TEXT NOT NULL,
+            reconciliation_status TEXT NOT NULL,
+            validation_errors_json TEXT NOT NULL DEFAULT '[]',
+            review_status TEXT NOT NULL DEFAULT 'PENDING'
+        );
+        CREATE TABLE transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            staging_transaction_id INTEGER UNIQUE,
+            statement_id INTEGER NOT NULL,
+            transaction_date TEXT NOT NULL,
+            post_date TEXT,
+            description TEXT NOT NULL,
+            reference TEXT,
+            debit_minor INTEGER NOT NULL,
+            credit_minor INTEGER NOT NULL,
+            signed_amount_minor INTEGER NOT NULL,
+            running_balance_minor INTEGER,
+            page_number INTEGER NOT NULL,
+            source_row_index INTEGER NOT NULL,
+            raw_text_line TEXT NOT NULL,
+            approved_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.close()
+
+    with ExpenseTrackerDB(db_path) as db:
+        cols = db.get_column_types("transactions")
+        assert "category_id" in cols
+        assert "entry_kind" in cols
+        assert "merchant_normalized" in cols
+        assert "matched_rule_id" in cols
+        assert "is_manual_override" in cols
+        assert len(db.list_categories()) >= 16
+        assert len(db.list_rules()) >= 25
+
