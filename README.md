@@ -42,6 +42,8 @@ Open `http://localhost:5173` (Vite proxies `/api/*` requests to `127.0.0.1:8000`
 
 ## Private VPS Deployment (Cloudflare Tunnel + Cloudflare Access)
 
+> For the complete step-by-step setup, rollback, backup, restore, and troubleshooting runbook, see **[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)**.
+
 In production, LedgerGate builds into a **single Docker container** where FastAPI serves both `/api/*` and the compiled React UI (`frontend/dist/`) on port `8000`. Your SQLite database stays outside the container in `./data/expenses.db`.
 
 ### Step 1: Put Cloudflare Zero Trust Access in Front of Your Subdomain *(Critical)*
