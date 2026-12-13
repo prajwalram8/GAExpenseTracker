@@ -125,30 +125,75 @@ Choose **Option A** if `cloudflared` is already installed on your VPS host, or *
 
 ---
 
-## Step 4: How Continuous Integration & Deployment (CI/CD) Works
+## Step 4: How Packaging & the CI/CD Lifecycle Work
 
-Every code change follows a safe, automated pipeline defined in `.github/workflows/ci-cd.yml`:
+### Local Development vs. Production Packaging
+In development you run two servers (Vite `:5173` for hot-reload and FastAPI `:8000` for Python). In production, our multi-stage `Dockerfile` eliminates Node.js from your VPS completely:
 
-1. **On Pull Request or feature branch push:**
-   - Runs all `pytest` backend & parser tests (`Python 3.12`).
-   - Typechecks and builds the React UI (`Node 22`).
-   - Builds the Docker image and runs an automated smoke test (`/api/health`, static UI `/`, and online SQLite backup).
-2. **On Merge to `main` (or version tag `v1.0.0`):**
-   - Runs all checks above, then publishes a multi-architecture image (`linux/amd64` + `linux/arm64`) to:
-     `ghcr.io/prajwalram8/gaexpensetracker:latest` (plus an immutable `sha-<commit>` tag).
-3. **On Your VPS:**
-   - **Automatic (with `--profile autoupdate`):** Watchtower checks GHCR every 5 minutes, pulls the new image, restarts `ledgergate`, and cleans up the old image while keeping `/srv/ledgergate/data/expenses.db` untouched.
-   - **Manual update anytime** (if you prefer not to run Watchtower):
+```mermaid
+flowchart LR
+    Code["GitHub Repository (Python + React)"] --> Stage1["Docker Build Stage 1 (Node 22)"]
+    Stage1 -->|"npm run build -> frontend/dist"| Stage2["Docker Build Stage 2 (Python 3.12 Slim)"]
+    Code -->|"src/ + scripts/ + pyproject.toml"| Stage2
+    Stage2 --> Image["Single GHCR Container Image"]
+    Image -->|"Pulls & runs on 127.0.0.1:8000"| VPS["Private VPS (FastAPI serves UI + /api/*)"]
+    VPS <-->|"Mounted Host Volume"| Disk[("/srv/ledgergate/data/expenses.db")]
+```
+
+### End-to-End CI/CD & Operational Lifecycle
+
+Every change follows 5 predictable stages from your edit to your live VPS:
+
+```mermaid
+sequenceDiagram
+    actor Dev as "You / Branch Edit"
+    participant GH as "GitHub (feat branch -> main)"
+    participant GHA as "GitHub Actions (.github/workflows/ci-cd.yml)"
+    participant GHCR as "GitHub Container Registry (ghcr.io)"
+    participant WT as "Watchtower on VPS (optional)"
+    participant App as "LedgerGate Container (127.0.0.1:8000)"
+    participant DB as "VPS Disk (/srv/ledgergate/data)"
+
+    Dev->>GH: 1. Push branch or open Pull Request
+    GH->>GHA: Trigger CI checks
+    GHA->>GHA: Job 1: pytest -v (synthetic PDFs + API)
+    GHA->>GHA: Job 2: npm run build (TypeScript + Vite)
+    GHA->>GHA: Job 3: docker build + live container smoke test
+    Note over GHA,GHCR: Feature branches stop after smoke test (no image published yet)
+
+    Dev->>GH: 2. Merge PR into main (or push tag v1.x)
+    GH->>GHA: Re-run all 3 CI jobs
+    GHA->>GHCR: 3. Push linux/amd64 + linux/arm64 images (:latest & :sha-xxxx)
+
+    WT->>GHCR: 4. Poll every 5 min for new :latest digest
+    GHCR-->>WT: New digest found -> pull image
+    WT->>App: Stop old container & start new container
+    App->>DB: docker-entrypoint.sh checks permissions + init_schema() migrates DB
+    Note over App,DB: Existing statements, rules & transactions stay untouched on host disk
+```
+
+### What Happens in Each Lifecycle Phase
+
+1. **Continuous Integration (Every Branch Push & Pull Request):**
+   - Defined in [`.github/workflows/ci-cd.yml`](../.github/workflows/ci-cd.yml).
+   - Runs **Backend & Parser Tests (`pytest -v`)**, **Frontend Typecheck & Build (`tsc -b && vite build`)**, and a **Docker Smoke Test** that actually boots the container and tests `GET /api/health`, `GET /`, and `/app/scripts/backup_sqlite.sh` inside Docker before anything is allowed to publish.
+2. **Continuous Delivery Build (Only on Merge to `main` or `v*` Tag):**
+   - GitHub Actions builds both Intel/AMD (`linux/amd64`) and ARM (`linux/arm64`) images and pushes them to `ghcr.io/prajwalram8/gaexpensetracker:latest` plus an immutable commit tag `sha-<commit>`.
+3. **VPS Deployment & Safe Schema Upgrades:**
+   - **Automatic (`--profile autoupdate`):** Watchtower checks GHCR every 5 minutes, pulls any new `:latest` image, cleanly swaps the container, and deletes old unused layers.
+   - **Manual update anytime** (if you prefer full manual control without Watchtower):
      ```bash
      cd /srv/ledgergate
      docker compose pull
      docker compose up -d
      ```
-
-### Rolling Back to a Previous Version
-Every build is also tagged with its commit SHA (`sha-xxxxxxx`). If an update ever behaves unexpectedly:
-1. Edit `/srv/ledgergate/.env` and pin `LEDGERGATE_IMAGE=ghcr.io/prajwalram8/gaexpensetracker:sha-<previous-sha>`.
-2. Run `docker compose pull && docker compose up -d`.
+   - On every container start, [`docker-entrypoint.sh`](../scripts/docker-entrypoint.sh) ensures `/app/data` and `/app/backups` permissions belong to non-root `appuser`, and FastAPI runs `db.init_schema()`, which automatically applies any new columns or tables to `/srv/ledgergate/data/expenses.db` without wiping existing data.
+4. **Live Request Traffic Lifecycle:**
+   - **Browser → Cloudflare HTTPS → Cloudflare Zero Trust Access** (verifies your email OTP/Google login at the edge) **→ `cloudflared` encrypted tunnel → `127.0.0.1:8000` inside your VPS**. Your VPS firewall needs zero open inbound HTTP/HTTPS ports.
+5. **Day-2 Rollback (If an Update Ever Misbehaves):**
+   - Because every CI release has an immutable SHA tag, rolling back takes 30 seconds:
+     1. Edit `/srv/ledgergate/.env` and set `LEDGERGATE_IMAGE=ghcr.io/prajwalram8/gaexpensetracker:sha-<previous-sha>`.
+     2. Run `docker compose pull && docker compose up -d`.
 
 ---
 

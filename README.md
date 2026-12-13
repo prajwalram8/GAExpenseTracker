@@ -4,6 +4,15 @@ A deterministic, privacy-first personal expense tracker with a **6-stage PDF sta
 
 ---
 
+## Documentation
+
+| Guide | What It Covers |
+| :--- | :--- |
+| **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** | Tech stack ("what builds what"), 6-stage PDF pipeline, Staging Gate, Categorization/Insights math, SQLite schema, and end-to-end diagrams |
+| **[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)** | Single-container Docker packaging, CI/CD release lifecycle, Cloudflare Zero Trust Access + Tunnel VPS setup, backups, and rollbacks |
+
+---
+
 ## Key Architecture & Financial Guarantees
 
 - **6-Stage Deterministic PDF Pipeline (`src/parser/`):**
