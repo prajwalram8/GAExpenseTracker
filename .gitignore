@@ -12,6 +12,7 @@ build/
 
 # Local SQLite database files (never commit personal financial data)
 data/
+backups/
 *.db
 *.db-shm
 *.db-wal
@@ -30,6 +31,7 @@ frontend/.vite/
 # Environment / secrets
 .env
 .env.*
+!.env.example
 
 # OS & VM home-directory files (outside project scope)
 .DS_Store
@@ -38,6 +40,8 @@ Thumbs.db
 /.bash_logout
 /.bashrc
 /.cache/
+/.config/
+/.docker/
 /.gemini/
 /.gitconfig
 /.gradle/
@@ -45,4 +49,5 @@ Thumbs.db
 /.npm/
 /.profile
 /GEMINI.md
+/prajwalram8/
 /upload/

@@ -1,0 +1,43 @@
+services:
+  ledgergate:
+    image: ${LEDGERGATE_IMAGE:-ghcr.io/prajwalram8/gaexpensetracker:latest}
+    build: .
+    container_name: ledgergate
+    restart: unless-stopped
+    ports:
+      # Bound strictly to localhost so Docker never exposes port 8000 publicly.
+      # Point your host cloudflared tunnel to http://127.0.0.1:8000 (or use --profile tunnel below).
+      - "127.0.0.1:${HOST_PORT:-8000}:8000"
+    environment:
+      EXPENSE_TRACKER_DB_PATH: /app/data/expenses.db
+    volumes:
+      - ./data:/app/data
+      - ./backups:/app/backups
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"
+
+  # Optional: run cloudflared inside Docker instead of on the VPS host:
+  #   docker compose --profile tunnel up -d
+  # In Cloudflare Zero Trust -> Tunnel Public Hostname, point service URL to http://ledgergate:8000
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: ledgergate-cloudflared
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      ledgergate:
+        condition: service_healthy
+
+  # Optional: auto-pull new images pushed to GHCR by GitHub Actions:
+  #   docker compose --profile autoupdate up -d
+  watchtower:
+    image: containrrr/watchtower:latest
+    container_name: ledgergate-watchtower
+    profiles: ["autoupdate"]
+    restart: unless-stopped
+    command: --label-enable --cleanup --interval 300
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
