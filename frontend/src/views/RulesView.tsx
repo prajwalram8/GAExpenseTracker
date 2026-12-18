@@ -18,6 +18,7 @@ import type {
   RuleDirection,
   RulePreviewResponse,
 } from '../api/types';
+import { ScrollableTable } from '../components/ScrollableTable';
 import {
   DIRECTION_LABELS,
   ENTRY_KIND_OPTIONS,
@@ -32,6 +33,8 @@ import type { RulePrefillFromTransaction } from './LedgerView';
 interface RulesViewProps {
   banks: string[];
   prefill?: RulePrefillFromTransaction | null;
+  hasUnappliedChanges?: boolean;
+  onUnappliedChangesChange?: (dirty: boolean) => void;
   onPrefillConsumed?: () => void;
   onRulesApplied: () => void;
 }
@@ -49,6 +52,8 @@ function validateRegexClient(matchType: MatchType, pattern: string): string | nu
 export function RulesView({
   banks,
   prefill = null,
+  hasUnappliedChanges: hasUnappliedChangesProp,
+  onUnappliedChangesChange,
   onPrefillConsumed,
   onRulesApplied,
 }: RulesViewProps) {
@@ -58,21 +63,35 @@ export function RulesView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [reapplying, setReapplying] = useState(false);
-  const [hasUnappliedChanges, setHasUnappliedChanges] = useState(false);
+  const [localUnappliedChanges, setLocalUnappliedChanges] = useState(false);
+  const hasUnappliedChanges = hasUnappliedChangesProp ?? localUnappliedChanges;
+
+  function setUnappliedChanges(dirty: boolean) {
+    setLocalUnappliedChanges(dirty);
+    onUnappliedChangesChange?.(dirty);
+  }
 
   // Rule Form State (used for both Create and Edit)
+  const initialCategoryId =
+    prefill?.categoryId && prefill.categoryId > 0 ? prefill.categoryId : 0;
   const [editingRuleId, setEditingRuleId] = useState<number | null>(null);
-  const [ruleName, setRuleName] = useState('');
-  const [priority, setPriority] = useState('50');
+  const [ruleName, setRuleName] = useState(prefill?.name ?? '');
+  const [priority, setPriority] = useState(prefill ? '40' : '50');
   const [matchField, setMatchField] = useState<MatchField>('description');
   const [matchType, setMatchType] = useState<MatchType>('contains');
-  const [pattern, setPattern] = useState('');
-  const [direction, setDirection] = useState<RuleDirection>('debit');
-  const [bankFilter, setBankFilter] = useState('');
-  const [categoryId, setCategoryId] = useState<number>(0);
-  const [entryKind, setEntryKind] = useState<EntryKind>('EXPENSE');
-  const [merchantNorm, setMerchantNorm] = useState('');
+  const [pattern, setPattern] = useState(prefill?.pattern ?? '');
+  const [direction, setDirection] = useState<RuleDirection>(prefill?.direction ?? 'debit');
+  const [bankFilter, setBankFilter] = useState(prefill?.bankFilter ?? '');
+  const [categoryId, setCategoryId] = useState<number>(initialCategoryId);
+  const [entryKind, setEntryKind] = useState<EntryKind>(prefill?.entryKind ?? 'EXPENSE');
+  const [merchantNorm, setMerchantNorm] = useState(prefill?.merchantNormalized ?? '');
   const [savingRule, setSavingRule] = useState(false);
+
+  // Refs prevent async loadAll() from overwriting active prefill, edit, or user selections.
+  const preserveSelectionRef = useRef<boolean>(Boolean(prefill));
+  const pendingPrefillKindRef = useRef<EntryKind | null>(prefill?.entryKind ?? null);
+  const editingRuleIdRef = useRef<number | null>(null);
+  const selectedCategoryIdRef = useRef<number>(initialCategoryId);
 
   // Dry-Run Preview State
   const [previewing, setPreviewing] = useState(false);
@@ -90,6 +109,8 @@ export function RulesView({
   const [catIsSpend, setCatIsSpend] = useState(true);
 
   const formRef = useRef<HTMLElement | null>(null);
+  const deleteBtnRefs = useRef<Record<number, HTMLButtonElement | null>>({});
+  const restoreDeleteFocusIdRef = useRef<number | null>(null);
 
   async function loadAll(initial = false) {
     if (initial) setLoading(true);
@@ -98,9 +119,23 @@ export function RulesView({
       const [cats, rls] = await Promise.all([listCategories(), listRules()]);
       setCategories(cats);
       setRules(rls);
-      if (categoryId === 0 && cats.length > 0) {
-        setCategoryId(cats[0].id);
-        setEntryKind(cats[0].default_entry_kind);
+      if (
+        cats.length > 0 &&
+        editingRuleIdRef.current === null &&
+        selectedCategoryIdRef.current === 0
+      ) {
+        if (preserveSelectionRef.current) {
+          const targetKind = pendingPrefillKindRef.current;
+          const matchedCat =
+            (targetKind && cats.find((c) => c.default_entry_kind === targetKind)) ||
+            cats[0];
+          selectedCategoryIdRef.current = matchedCat.id;
+          setCategoryId((prev) => (prev > 0 ? prev : matchedCat.id));
+        } else {
+          selectedCategoryIdRef.current = cats[0].id;
+          setCategoryId((prev) => (prev > 0 ? prev : cats[0].id));
+          setEntryKind(cats[0].default_entry_kind);
+        }
       }
     } catch (err) {
       setErrorMsg(getErrorMessage(err, 'Failed to load rules.'));
@@ -111,12 +146,35 @@ export function RulesView({
 
   useEffect(() => {
     void loadAll(true);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (confirmDeleteId === null && restoreDeleteFocusIdRef.current !== null) {
+      const targetId = restoreDeleteFocusIdRef.current;
+      restoreDeleteFocusIdRef.current = null;
+      deleteBtnRefs.current[targetId]?.focus();
+    }
+  }, [confirmDeleteId]);
+
+  useEffect(() => {
+    if (confirmDeleteId === null) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      restoreDeleteFocusIdRef.current = confirmDeleteId;
+      setConfirmDeleteId(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [confirmDeleteId]);
 
   // Pre-fill form when launched from Ledger's "+ Rule" button.
   useEffect(() => {
     if (!prefill) return;
+    preserveSelectionRef.current = true;
+    pendingPrefillKindRef.current = prefill.entryKind;
+    editingRuleIdRef.current = null;
+
     setEditingRuleId(null);
     setRuleName(prefill.name);
     setPriority('40');
@@ -127,6 +185,7 @@ export function RulesView({
     setBankFilter(prefill.bankFilter);
     setMerchantNorm(prefill.merchantNormalized);
     if (prefill.categoryId && prefill.categoryId > 0) {
+      selectedCategoryIdRef.current = prefill.categoryId;
       setCategoryId(prefill.categoryId);
     }
     setEntryKind(prefill.entryKind);
@@ -147,6 +206,9 @@ export function RulesView({
   }
 
   function resetRuleForm() {
+    preserveSelectionRef.current = false;
+    pendingPrefillKindRef.current = null;
+    editingRuleIdRef.current = null;
     setEditingRuleId(null);
     setRuleName('');
     setPriority('50');
@@ -160,6 +222,10 @@ export function RulesView({
   }
 
   function startEditRule(rule: CategorizationRule) {
+    preserveSelectionRef.current = true;
+    pendingPrefillKindRef.current = null;
+    editingRuleIdRef.current = rule.id;
+    selectedCategoryIdRef.current = rule.category_id;
     setEditingRuleId(rule.id);
     setRuleName(rule.name);
     setPriority(String(rule.priority));
@@ -235,7 +301,7 @@ export function RulesView({
         );
       }
       resetRuleForm();
-      setHasUnappliedChanges(true);
+      setUnappliedChanges(true);
       await loadAll();
     } catch (err) {
       setErrorMsg(getErrorMessage(err, 'Failed to save rule.'));
@@ -248,7 +314,7 @@ export function RulesView({
     setErrorMsg(null);
     try {
       await patchRule(rule.id, { is_active: !rule.is_active });
-      setHasUnappliedChanges(true);
+      setUnappliedChanges(true);
       await loadAll();
     } catch (err) {
       setErrorMsg(getErrorMessage(err, 'Failed to toggle rule.'));
@@ -261,7 +327,7 @@ export function RulesView({
     setErrorMsg(null);
     try {
       await patchRule(rule.id, { priority: nextPriority });
-      setHasUnappliedChanges(true);
+      setUnappliedChanges(true);
       await loadAll();
     } catch (err) {
       setErrorMsg(getErrorMessage(err, 'Failed to reorder rule priority.'));
@@ -273,8 +339,9 @@ export function RulesView({
     try {
       await deleteRule(rule.id);
       if (editingRuleId === rule.id) resetRuleForm();
+      restoreDeleteFocusIdRef.current = null;
       setConfirmDeleteId(null);
-      setHasUnappliedChanges(true);
+      setUnappliedChanges(true);
       setStatusMsg(`Deleted rule "${rule.name}".`);
       await loadAll();
     } catch (err) {
@@ -288,7 +355,7 @@ export function RulesView({
     setStatusMsg(null);
     try {
       const summary = await reapplyRules();
-      setHasUnappliedChanges(false);
+      setUnappliedChanges(false);
       setStatusMsg(
         `Re-evaluated ${summary.evaluated_count} rows: ${summary.updated_count} updated, ${summary.skipped_manual_count} manual override${summary.skipped_manual_count === 1 ? '' : 's'} preserved.`,
       );
@@ -548,6 +615,9 @@ export function RulesView({
               value={categoryId}
               onChange={(e) => {
                 const id = Number(e.target.value);
+                preserveSelectionRef.current = true;
+                pendingPrefillKindRef.current = null;
+                selectedCategoryIdRef.current = id;
                 setCategoryId(id);
                 const cat = categories.find((c) => c.id === id);
                 if (cat) setEntryKind(cat.default_entry_kind);
@@ -571,6 +641,7 @@ export function RulesView({
               className="select"
               value={entryKind}
               onChange={(e) => {
+                preserveSelectionRef.current = true;
                 setEntryKind(e.target.value as EntryKind);
                 setPreviewResult(null);
               }}
@@ -665,48 +736,50 @@ export function RulesView({
             </div>
 
             {previewResult.samples.length > 0 && (
-              <div className="table-wrap" style={{ marginTop: 8 }}>
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th scope="col">Date</th>
-                      <th scope="col">Description</th>
-                      <th scope="col" className="num">
-                        Amount
-                      </th>
-                      <th scope="col">Effect</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {previewResult.samples.map((s) => (
-                      <tr key={s.transaction_id}>
-                        <td className="mono cell-nowrap">{s.transaction_date}</td>
-                        <td>{s.description}</td>
-                        <td className="num mono cell-nowrap">
-                          {formatMoney(s.amount)} {s.currency}
-                        </td>
-                        <td className="cell-nowrap">
-                          {s.is_manual_override ? (
-                            <span className="badge badge-neutral">Manual override kept</span>
-                          ) : s.shadowed_by_higher_priority ? (
-                            <span className="badge badge-flag">
-                              Higher-priority rule wins
-                            </span>
-                          ) : s.would_change ? (
-                            <span>
-                              {s.current_category_name} &rarr;{' '}
-                              <strong>{s.proposed_category_name}</strong>
-                            </span>
-                          ) : (
-                            <span style={{ color: 'var(--ink-muted)' }}>
-                              Already {s.current_category_name}
-                            </span>
-                          )}
-                        </td>
+              <div style={{ marginTop: 8 }}>
+                <ScrollableTable>
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Date</th>
+                        <th scope="col">Description</th>
+                        <th scope="col" className="num">
+                          Amount
+                        </th>
+                        <th scope="col">Effect</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {previewResult.samples.map((s) => (
+                        <tr key={s.transaction_id}>
+                          <td className="mono cell-nowrap">{s.transaction_date}</td>
+                          <td>{s.description}</td>
+                          <td className="num mono cell-nowrap">
+                            {formatMoney(s.amount)} {s.currency}
+                          </td>
+                          <td className="cell-nowrap">
+                            {s.is_manual_override ? (
+                              <span className="badge badge-neutral">Manual override kept</span>
+                            ) : s.shadowed_by_higher_priority ? (
+                              <span className="badge badge-flag">
+                                Higher-priority rule wins
+                              </span>
+                            ) : s.would_change ? (
+                              <span>
+                                {s.current_category_name} &rarr;{' '}
+                                <strong>{s.proposed_category_name}</strong>
+                              </span>
+                            ) : (
+                              <span style={{ color: 'var(--ink-muted)' }}>
+                                Already {s.current_category_name}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </ScrollableTable>
               </div>
             )}
           </div>
@@ -749,7 +822,7 @@ export function RulesView({
             <div className="skeleton-block" style={{ height: 180 }} />
           </div>
         ) : (
-          <div className="table-wrap">
+          <ScrollableTable>
             <table className="data-table">
               <thead>
                 <tr>
@@ -781,7 +854,7 @@ export function RulesView({
                       style={!r.is_active ? { background: 'var(--bg-canvas)' } : undefined}
                     >
                       <td className="mono cell-nowrap">
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                           <span
                             title={
                               hasTie
@@ -819,7 +892,7 @@ export function RulesView({
                           </button>
                         </div>
                       </td>
-                      <td style={{ fontWeight: 600 }}>
+                      <td style={{ fontWeight: 600, wordBreak: 'break-word' }}>
                         {r.name}
                         {r.bank_filter && (
                           <div style={{ fontSize: 11, color: 'var(--ink-muted)', fontWeight: 400 }}>
@@ -827,7 +900,7 @@ export function RulesView({
                           </div>
                         )}
                       </td>
-                      <td style={{ maxWidth: 300 }}>
+                      <td style={{ maxWidth: 260 }}>
                         <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginBottom: 3 }}>
                           <span className="badge badge-neutral">
                             {MATCH_FIELD_LABELS[r.match_field]}
@@ -860,7 +933,7 @@ export function RulesView({
                         )}
                       </td>
                       <td className="cell-nowrap">{DIRECTION_LABELS[r.direction]}</td>
-                      <td className="cell-nowrap">
+                      <td style={{ wordBreak: 'break-word' }}>
                         <span className="cat-pill-inline">
                           <span
                             className="cat-dot"
@@ -869,10 +942,10 @@ export function RulesView({
                           {r.category_name}
                         </span>
                       </td>
-                      <td className="cell-nowrap" style={{ fontSize: 12 }}>
+                      <td style={{ fontSize: 12, wordBreak: 'break-word' }}>
                         {formatEntryKind(r.entry_kind)}
                       </td>
-                      <td className="cell-nowrap">{r.merchant_normalized ?? 'Auto'}</td>
+                      <td style={{ wordBreak: 'break-word' }}>{r.merchant_normalized ?? 'Auto'}</td>
                       <td className="cell-nowrap">
                         <span className={`badge ${r.is_active ? 'badge-pass' : 'badge-neutral'}`}>
                           {r.is_active ? 'Active' : 'Paused'}
@@ -880,7 +953,7 @@ export function RulesView({
                       </td>
                       <td className="sticky-actions-col">
                         {isConfirmingDel ? (
-                          <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                          <div className="table-actions-row">
                             <button
                               type="button"
                               className="btn btn-sm btn-danger"
@@ -891,13 +964,16 @@ export function RulesView({
                             <button
                               type="button"
                               className="btn btn-sm"
-                              onClick={() => setConfirmDeleteId(null)}
+                              onClick={() => {
+                                restoreDeleteFocusIdRef.current = r.id;
+                                setConfirmDeleteId(null);
+                              }}
                             >
                               Cancel
                             </button>
                           </div>
                         ) : (
-                          <div style={{ display: 'flex', gap: 4 }}>
+                          <div className="table-actions-row">
                             <button
                               type="button"
                               className="btn btn-sm btn-ghost"
@@ -913,6 +989,9 @@ export function RulesView({
                               {r.is_active ? 'Pause' : 'Enable'}
                             </button>
                             <button
+                              ref={(el) => {
+                                deleteBtnRefs.current[r.id] = el;
+                              }}
                               type="button"
                               className="btn btn-sm btn-ghost"
                               style={{ color: 'var(--status-err-fg)' }}
@@ -928,7 +1007,7 @@ export function RulesView({
                 })}
               </tbody>
             </table>
-          </div>
+          </ScrollableTable>
         )}
       </section>
 
