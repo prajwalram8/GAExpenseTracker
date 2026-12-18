@@ -42,6 +42,15 @@ jobs:
       - name: Install frontend dependencies
         run: npm --prefix frontend ci
 
+      - name: Lint frontend code
+        run: npm --prefix frontend run lint
+
+      - name: Verify static CSS classes
+        run: npm --prefix frontend run check:css
+
+      - name: Run frontend unit tests
+        run: npm --prefix frontend test
+
       - name: Typecheck & build static UI
         run: npm --prefix frontend run build
 

@@ -3,7 +3,18 @@ import {
   buildLedgerExportCsvUrl,
   getInsightsDashboard,
 } from '../api/client';
-import type { DashboardInsights, MonthlyTrendPoint } from '../api/types';
+import type {
+  DashboardInsights,
+  MonthlyTrendPoint,
+  StatementSummary,
+} from '../api/types';
+import { DateRangeControl } from '../components/DateRangeControl';
+import { KpiStatCard } from '../components/KpiStatCard';
+import { ScrollableTable } from '../components/ScrollableTable';
+import {
+  type ComparabilityResult,
+  computeFairDashboardComparisons,
+} from '../utils/coverage';
 import {
   formatMoney,
   formatMonthShort,
@@ -22,6 +33,7 @@ export interface LedgerDrillOptions {
 }
 
 interface InsightsViewProps {
+  statements?: StatementSummary[];
   refreshToken: number;
   onDrillToLedger: (opts: LedgerDrillOptions) => void;
   onNavigateTab: (tab: 'upload' | 'staging') => void;
@@ -49,10 +61,12 @@ function formatMinorLabel(minorVal: number): string {
 function MonthlyTrendChart({
   points,
   currency,
+  trendComparability,
   onSelectMonth,
 }: {
   points: MonthlyTrendPoint[];
   currency: string;
+  trendComparability: Map<string, ComparabilityResult & { pctHiddenLarge: boolean }>;
   onSelectMonth: (month: string) => void;
 }) {
   const [activeIdx, setActiveIdx] = useState<number | null>(null);
@@ -88,6 +102,7 @@ function MonthlyTrendChart({
   const barWidth = Math.min(54, Math.max(24, slotWidth * 0.48));
 
   const activePoint = activeIdx !== null ? points[activeIdx] : null;
+  const activeComp = activePoint ? trendComparability.get(activePoint.month) : undefined;
 
   return (
     <div>
@@ -108,9 +123,15 @@ function MonthlyTrendChart({
             {!isZeroAmount(activePoint.fees_interest)
               ? ` · Fees ${formatMoney(activePoint.fees_interest)}`
               : ''}
-            {activePoint.mom_change_pct !== null
+            {activeComp?.comparable &&
+            !activeComp.pctHiddenLarge &&
+            activePoint.mom_change_pct !== null
               ? ` · ${isNegativeAmount(activePoint.mom_change_pct) ? '' : '+'}${activePoint.mom_change_pct}% MoM`
-              : ''}
+              : activeComp?.comparable &&
+                  activeComp.pctHiddenLarge &&
+                  activePoint.mom_change_amount !== null
+                ? ` · ${formatMoney(activePoint.mom_change_amount, { sign: 'always' })} ${currency} MoM`
+                : ''}
             )
           </span>
         ) : (
@@ -236,6 +257,7 @@ function MonthlyTrendChart({
 }
 
 export function InsightsView({
+  statements = [],
   refreshToken,
   onDrillToLedger,
   onNavigateTab,
@@ -280,6 +302,18 @@ export function InsightsView({
     };
   }, [dateFrom, dateTo, bankFilter, currency, refreshToken]);
 
+  const kpis = data?.kpis;
+  const cmp = data?.comparisons;
+  const fair =
+    data && kpis && cmp
+      ? computeFairDashboardComparisons(statements, data.monthly_trend, cmp, {
+          bankFilter,
+          currency: currency || kpis.currency,
+          dateFrom,
+          dateTo,
+        })
+      : null;
+
   function applyPreset(preset: 'all' | 'this_month' | 'last_3m' | 'ytd') {
     setActivePreset(preset);
     if (preset === 'all') {
@@ -287,8 +321,8 @@ export function InsightsView({
       setDateTo('');
       return;
     }
-    // Anchor presets to the latest available month in the dataset (falls back to today).
-    const latestMonth = data?.comparisons?.latest_month;
+    // Anchor presets to the latest complete (or available) month in the dataset.
+    const latestMonth = fair?.latestMonth ?? data?.comparisons?.latest_month;
     const anchor = latestMonth
       ? new Date(
           parseInt(latestMonth.slice(0, 4), 10),
@@ -315,8 +349,6 @@ export function InsightsView({
     }
   }
 
-  const kpis = data?.kpis;
-  const cmp = data?.comparisons;
   const exportUrl = buildLedgerExportCsvUrl({
     bank_name: bankFilter || undefined,
     date_from: dateFrom || undefined,
@@ -406,37 +438,19 @@ export function InsightsView({
               </select>
             </div>
 
-            <div className="field-group">
-              <label htmlFor="insights-date-from" className="field-label">
-                From
-              </label>
-              <input
-                id="insights-date-from"
-                type="date"
-                className="input mono"
-                value={dateFrom}
-                onChange={(e) => {
-                  setActivePreset('all');
-                  setDateFrom(e.target.value);
-                }}
-              />
-            </div>
-
-            <div className="field-group">
-              <label htmlFor="insights-date-to" className="field-label">
-                To
-              </label>
-              <input
-                id="insights-date-to"
-                type="date"
-                className="input mono"
-                value={dateTo}
-                onChange={(e) => {
-                  setActivePreset('all');
-                  setDateTo(e.target.value);
-                }}
-              />
-            </div>
+            <DateRangeControl
+              idPrefix="insights"
+              dateFrom={dateFrom}
+              dateTo={dateTo}
+              onChangeFrom={(val) => {
+                setActivePreset('all');
+                setDateFrom(val);
+              }}
+              onChangeTo={(val) => {
+                setActivePreset('all');
+                setDateTo(val);
+              }}
+            />
 
             {(bankFilter || dateFrom || dateTo || currency) && (
               <button
@@ -529,125 +543,136 @@ export function InsightsView({
         </div>
       )}
 
-      {data && kpis && cmp && (kpis.transaction_count > 0 || bankFilter || dateFrom || dateTo) && (
+      {data && kpis && cmp && fair && (kpis.transaction_count > 0 || bankFilter || dateFrom || dateTo) && (
         <div className={`stack-gap${loading ? ' busy-fade' : ''}`}>
           {/* 4 Headline Comparison KPI Cards */}
           <div className="kpi-grid">
-            {/* Card 1: Latest Month vs Prior Month */}
-            <button
-              type="button"
-              className="surface kpi-card kpi-card-btn"
-              disabled={!cmp.latest_month}
+            {/* Card 1: Latest Complete Month vs Prior Month */}
+            <KpiStatCard
+              label={`${fair.latestMonth ? `${formatMonthShort(fair.latestMonth)} Spend` : 'Latest Month'} (${kpis.currency})`}
+              value={formatMoney(fair.latestMonthSpend)}
+              disabled={!fair.latestMonth}
               onClick={() => {
-                if (!cmp.latest_month) return;
-                const rng = monthRange(cmp.latest_month);
+                if (!fair.latestMonth) return;
+                const rng = monthRange(fair.latestMonth);
                 drillWithFilters({ dateFrom: rng.from, dateTo: rng.to });
               }}
-            >
-              <span className="recon-label">
-                {cmp.latest_month ? `${formatMonthShort(cmp.latest_month)} Spend` : 'Latest Month'} ({kpis.currency})
-              </span>
-              <span className="kpi-value">{formatMoney(cmp.latest_month_spend)}</span>
-              {cmp.mom_delta_pct !== null && cmp.previous_month ? (
-                <span
-                  className={`kpi-delta ${
-                    isZeroAmount(cmp.mom_delta_pct)
-                      ? 'flat'
-                      : isNegativeAmount(cmp.mom_delta_pct)
-                        ? 'down'
-                        : 'up'
-                  }`}
-                >
-                  {isNegativeAmount(cmp.mom_delta_pct) ? '▼' : '▲'}{' '}
-                  {isNegativeAmount(cmp.mom_delta_pct) ? '' : '+'}
-                  {cmp.mom_delta_pct}% vs. {formatMonthShort(cmp.previous_month)}
-                </span>
-              ) : (
-                <span className="kpi-sub">Add another month to compare trend</span>
-              )}
-            </button>
+              footer={
+                fair.momComparable && fair.previousMonth && fair.momDeltaAmount !== null ? (
+                  <span
+                    className={`kpi-delta ${
+                      isZeroAmount(fair.momDeltaAmount)
+                        ? 'flat'
+                        : isNegativeAmount(fair.momDeltaAmount)
+                          ? 'down'
+                          : 'up'
+                    }`}
+                  >
+                    {isNegativeAmount(fair.momDeltaAmount) ? '▼' : '▲'}{' '}
+                    {fair.momDeltaPct !== null
+                      ? `${isNegativeAmount(fair.momDeltaPct) ? '' : '+'}${fair.momDeltaPct}%`
+                      : `${formatMoney(fair.momDeltaAmount, { sign: 'always' })} ${kpis.currency}`}{' '}
+                    vs. {formatMonthShort(fair.previousMonth)}
+                  </span>
+                ) : (
+                  <span className="kpi-sub">
+                    {fair.momReason ?? 'Add another month to compare'}
+                  </span>
+                )
+              }
+            />
 
-            {/* Card 2: Rolling 3-Month Average */}
-            <div className="surface kpi-card">
-              <span className="recon-label">
-                {cmp.months_in_average >= 3
+            {/* Card 2: Complete-Months Rolling Average */}
+            <KpiStatCard
+              label={`${
+                fair.rollingAvgMonths >= 3
                   ? '3-Month Average'
-                  : `${cmp.months_in_average || 1}-Month Average`}{' '}
-                ({kpis.currency})
-              </span>
-              <span className="kpi-value">
-                {cmp.three_month_avg_spend ? formatMoney(cmp.three_month_avg_spend) : '—'}
-              </span>
-              {cmp.vs_three_month_avg_pct !== null && cmp.vs_three_month_avg_amount ? (
-                <span
-                  className={`kpi-delta ${
-                    isZeroAmount(cmp.vs_three_month_avg_amount)
-                      ? 'flat'
-                      : isNegativeAmount(cmp.vs_three_month_avg_amount)
-                        ? 'down'
-                        : 'up'
-                  }`}
-                >
-                  {isNegativeAmount(cmp.vs_three_month_avg_amount)
-                    ? `▼ ${cmp.vs_three_month_avg_pct.replace('-', '')}% below average`
-                    : `▲ +${cmp.vs_three_month_avg_pct}% above average`}
-                </span>
-              ) : (
-                <span className="kpi-sub">Needs at least 2 months of spending</span>
-              )}
-            </div>
+                  : `${fair.rollingAvgMonths || 1}-Month Average`
+              } (${kpis.currency})`}
+              value={fair.rollingAvgSpend ? formatMoney(fair.rollingAvgSpend) : '—'}
+              footer={
+                fair.vsAvgComparable && fair.vsAvgAmount !== null ? (
+                  <span
+                    className={`kpi-delta ${
+                      isZeroAmount(fair.vsAvgAmount)
+                        ? 'flat'
+                        : isNegativeAmount(fair.vsAvgAmount)
+                          ? 'down'
+                          : 'up'
+                    }`}
+                  >
+                    {fair.vsAvgPct !== null
+                      ? isNegativeAmount(fair.vsAvgAmount)
+                        ? `▼ ${fair.vsAvgPct.replace('-', '')}% below average`
+                        : `▲ +${fair.vsAvgPct}% above average`
+                      : isNegativeAmount(fair.vsAvgAmount)
+                        ? `▼ ${formatMoney(fair.vsAvgAmount, { sign: 'always' })} ${kpis.currency} below average`
+                        : `▲ ${formatMoney(fair.vsAvgAmount, { sign: 'always' })} ${kpis.currency} above average`}
+                  </span>
+                ) : (
+                  <span className="kpi-sub">
+                    {fair.vsAvgReason ?? 'Needs at least 2 complete months'}
+                  </span>
+                )
+              }
+            />
 
             {/* Card 3: Top Category Mover */}
-            {cmp.top_mover ? (
-              <button
-                type="button"
-                className="surface kpi-card kpi-card-btn"
-                onClick={() =>
-                  drillWithFilters({ categoryId: cmp.top_mover?.category_id ?? undefined })
+            {fair.topMover ? (
+              <KpiStatCard
+                label="Biggest Category Shift"
+                value={
+                  <span style={{ fontSize: 18, fontFamily: 'var(--font-sans)', lineHeight: 1.25 }}>
+                    <span
+                      className="cat-dot"
+                      style={{
+                        background: fair.topMover.category_color,
+                        marginRight: 7,
+                        verticalAlign: 'middle',
+                      }}
+                    />
+                    {fair.topMover.category_name}
+                  </span>
                 }
-              >
-                <span className="recon-label">Biggest Category Shift</span>
-                <span
-                  className="kpi-value"
-                  style={{ fontSize: 18, fontFamily: 'var(--font-sans)', lineHeight: 1.3 }}
-                >
+                onClick={() =>
+                  drillWithFilters({ categoryId: fair.topMover?.category_id ?? undefined })
+                }
+                footer={
                   <span
-                    className="cat-dot"
-                    style={{
-                      background: cmp.top_mover.category_color,
-                      marginRight: 7,
-                      verticalAlign: 'middle',
-                    }}
-                  />
-                  {cmp.top_mover.category_name}
-                </span>
-                <span
-                  className={`kpi-delta ${
-                    isNegativeAmount(cmp.top_mover.delta_amount) ? 'down' : 'up'
-                  }`}
-                >
-                  {isNegativeAmount(cmp.top_mover.delta_amount) ? '▼' : '▲'}{' '}
-                  {formatMoney(cmp.top_mover.delta_amount, { sign: 'always' })} {kpis.currency}{' '}
-                  vs. {formatMonthShort(cmp.top_mover.previous_month)}
-                </span>
-              </button>
+                    className={`kpi-delta ${
+                      isNegativeAmount(fair.topMover.delta_amount) ? 'down' : 'up'
+                    }`}
+                  >
+                    {isNegativeAmount(fair.topMover.delta_amount) ? '▼' : '▲'}{' '}
+                    {formatMoney(fair.topMover.delta_amount, { sign: 'always' })}{' '}
+                    {kpis.currency} vs. {formatMonthShort(fair.topMover.previous_month)}
+                  </span>
+                }
+              />
             ) : (
-              <div className="surface kpi-card">
-                <span className="recon-label">Biggest Category Shift</span>
-                <span className="kpi-value">—</span>
-                <span className="kpi-sub">Compares latest vs. prior month</span>
-              </div>
+              <KpiStatCard
+                label="Biggest Category Shift"
+                value="—"
+                footer={
+                  <span className="kpi-sub">
+                    {fair.momReason ?? 'Compares latest vs. prior month'}
+                  </span>
+                }
+              />
             )}
 
             {/* Card 4: Total Period Net Spend */}
-            <div className="surface kpi-card">
-              <span className="recon-label">Total Net Spend ({kpis.currency})</span>
-              <span className="kpi-value">{formatMoney(kpis.net_spend)}</span>
-              <span className="kpi-sub">
-                Gross {formatMoney(kpis.gross_spend)} − Refunds {formatMoney(kpis.total_refunds)} ·{' '}
-                {kpis.spend_transaction_count} item{kpis.spend_transaction_count === 1 ? '' : 's'}
-              </span>
-            </div>
+            <KpiStatCard
+              label={`Total Net Spend (${kpis.currency})`}
+              value={formatMoney(kpis.net_spend)}
+              footer={
+                <span className="kpi-sub">
+                  Gross {formatMoney(kpis.gross_spend)} − Refunds{' '}
+                  {formatMoney(kpis.total_refunds)} · {kpis.spend_transaction_count} item
+                  {kpis.spend_transaction_count === 1 ? '' : 's'}
+                </span>
+              }
+            />
           </div>
 
           {/* Compact Data Health & Card Mechanics Strip */}
@@ -708,6 +733,7 @@ export function InsightsView({
             <MonthlyTrendChart
               points={data.monthly_trend}
               currency={kpis.currency}
+              trendComparability={fair.trendComparability}
               onSelectMonth={(month) => {
                 const rng = monthRange(month);
                 drillWithFilters({ dateFrom: rng.from, dateTo: rng.to });
@@ -797,7 +823,7 @@ export function InsightsView({
                   No bank data available yet.
                 </div>
               ) : (
-                <div className="table-wrap">
+                <ScrollableTable>
                   <table className="data-table">
                     <thead>
                       <tr>
@@ -868,7 +894,7 @@ export function InsightsView({
                       })}
                     </tbody>
                   </table>
-                </div>
+                </ScrollableTable>
               )}
             </section>
           </div>
@@ -882,7 +908,7 @@ export function InsightsView({
                   No merchants recorded yet.
                 </div>
               ) : (
-                <div className="table-wrap">
+                <ScrollableTable>
                   <table className="data-table">
                     <thead>
                       <tr>
@@ -928,7 +954,7 @@ export function InsightsView({
                       ))}
                     </tbody>
                   </table>
-                </div>
+                </ScrollableTable>
               )}
             </section>
 
@@ -940,7 +966,7 @@ export function InsightsView({
                     None detected yet — requires consistent charges across 2 or more months.
                   </p>
                 ) : (
-                  <div className="table-wrap">
+                  <ScrollableTable>
                     <table className="data-table">
                       <thead>
                         <tr>
@@ -980,7 +1006,7 @@ export function InsightsView({
                         ))}
                       </tbody>
                     </table>
-                  </div>
+                  </ScrollableTable>
                 )}
               </div>
 
@@ -991,7 +1017,7 @@ export function InsightsView({
                     No unusual high-value spikes detected in this period.
                   </p>
                 ) : (
-                  <div className="table-wrap">
+                  <ScrollableTable>
                     <table className="data-table">
                       <thead>
                         <tr>
@@ -1029,7 +1055,7 @@ export function InsightsView({
                         ))}
                       </tbody>
                     </table>
-                  </div>
+                  </ScrollableTable>
                 )}
               </div>
             </section>

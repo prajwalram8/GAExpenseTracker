@@ -10,6 +10,7 @@ import type {
   StatementDetail,
   StatementSummary,
 } from '../api/types';
+import { ScrollableTable } from '../components/ScrollableTable';
 import {
   formatMoney,
   formatTimestamp,
@@ -65,6 +66,15 @@ export function StagingReviewView({
 
   // Client-side cache eliminates jarring unmount flashes when switching statements.
   const detailCacheRef = useRef<Map<number, StatementDetail>>(new Map());
+  const editBtnRefs = useRef<Record<number, HTMLButtonElement | null>>({});
+  const sourceBtnRefs = useRef<Record<number, HTMLButtonElement | null>>({});
+  const deleteBtnRef = useRef<HTMLButtonElement | null>(null);
+  const restoreFocusRef = useRef<
+    | { kind: 'edit'; id: number }
+    | { kind: 'source'; id: number }
+    | { kind: 'delete' }
+    | null
+  >(null);
 
   const counts = {
     ALL: statements.length,
@@ -137,6 +147,44 @@ export function StagingReviewView({
     };
   }, [selectedStatementId]);
 
+  useEffect(() => {
+    const pending = restoreFocusRef.current;
+    if (!pending) return;
+    if (pending.kind === 'edit' && editingRowId === null) {
+      restoreFocusRef.current = null;
+      editBtnRefs.current[pending.id]?.focus();
+    } else if (pending.kind === 'source' && expandedRowId === null) {
+      restoreFocusRef.current = null;
+      sourceBtnRefs.current[pending.id]?.focus();
+    } else if (pending.kind === 'delete' && !confirmDelete) {
+      restoreFocusRef.current = null;
+      deleteBtnRef.current?.focus();
+    }
+  }, [editingRowId, expandedRowId, confirmDelete]);
+
+  useEffect(() => {
+    if (editingRowId === null && expandedRowId === null && !confirmDelete) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (editingRowId !== null) {
+        e.preventDefault();
+        restoreFocusRef.current = { kind: 'edit', id: editingRowId };
+        setEditingRowId(null);
+        setDraft(null);
+      } else if (confirmDelete) {
+        e.preventDefault();
+        restoreFocusRef.current = { kind: 'delete' };
+        setConfirmDelete(false);
+      } else if (expandedRowId !== null) {
+        e.preventDefault();
+        restoreFocusRef.current = { kind: 'source', id: expandedRowId };
+        setExpandedRowId(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [editingRowId, expandedRowId, confirmDelete]);
+
   function startEdit(txn: StagingTransaction) {
     setEditingRowId(txn.id);
     setDraft({
@@ -152,6 +200,9 @@ export function StagingReviewView({
   }
 
   function cancelEdit() {
+    if (editingRowId !== null) {
+      restoreFocusRef.current = { kind: 'edit', id: editingRowId };
+    }
     setEditingRowId(null);
     setDraft(null);
   }
@@ -602,7 +653,7 @@ export function StagingReviewView({
               )}
 
               {/* Transactions Table */}
-              <div className="table-wrap">
+              <ScrollableTable>
                 <table className="data-table">
                   <thead>
                     <tr>
@@ -610,7 +661,7 @@ export function StagingReviewView({
                       <th scope="col">Pg</th>
                       <th scope="col">Date</th>
                       {hasPostDate && <th scope="col">Posted</th>}
-                      <th scope="col" style={{ minWidth: 260 }}>
+                      <th scope="col" className="desc-col">
                         Description
                       </th>
                       {hasRef && <th scope="col">Ref</th>}
@@ -687,7 +738,7 @@ export function StagingReviewView({
                                 <td>
                                   <input
                                     className="input input-sm"
-                                    style={{ width: '100%', minWidth: 220 }}
+                                    style={{ width: '100%', minWidth: 160 }}
                                     aria-label="Description"
                                     value={draft.description}
                                     onKeyDown={(e) => handleEditKeyDown(e, txn.id)}
@@ -713,7 +764,7 @@ export function StagingReviewView({
                                 <td className="num">
                                   <input
                                     className="input input-sm mono"
-                                    style={{ width: 92, textAlign: 'right' }}
+                                    style={{ width: 88, textAlign: 'right' }}
                                     aria-label="Debit amount"
                                     value={draft.debit}
                                     onKeyDown={(e) => handleEditKeyDown(e, txn.id)}
@@ -725,7 +776,7 @@ export function StagingReviewView({
                                 <td className="num">
                                   <input
                                     className="input input-sm mono"
-                                    style={{ width: 92, textAlign: 'right' }}
+                                    style={{ width: 88, textAlign: 'right' }}
                                     aria-label="Credit amount"
                                     value={draft.credit}
                                     onKeyDown={(e) => handleEditKeyDown(e, txn.id)}
@@ -743,8 +794,11 @@ export function StagingReviewView({
                                   <span className="badge badge-neutral">Editing</span>
                                 </td>
                                 <td className="sticky-actions-col">
-                                  <div style={{ display: 'flex', gap: 4 }}>
+                                  <div className="table-actions-row">
                                     <button
+                                      ref={(el) => {
+                                        sourceBtnRefs.current[txn.id] = el;
+                                      }}
                                       type="button"
                                       className="btn btn-sm btn-ghost"
                                       aria-expanded={isExpanded}
@@ -752,7 +806,7 @@ export function StagingReviewView({
                                         setExpandedRowId(isExpanded ? null : txn.id)
                                       }
                                     >
-                                      {isExpanded ? 'Hide PDF' : 'PDF'}
+                                      {isExpanded ? 'Hide source line' : 'View source line'}
                                     </button>
                                     <button
                                       type="button"
@@ -780,7 +834,7 @@ export function StagingReviewView({
                                     {txn.post_date ?? '—'}
                                   </td>
                                 )}
-                                <td>
+                                <td className="desc-col">
                                   <div
                                     className={`desc-clamp${isDescExpanded ? ' expanded' : ''}`}
                                   >
@@ -802,7 +856,9 @@ export function StagingReviewView({
                                   )}
                                 </td>
                                 {hasRef && (
-                                  <td className="mono cell-nowrap">{txn.reference ?? '—'}</td>
+                                  <td className="mono" style={{ wordBreak: 'break-word' }}>
+                                    {txn.reference ?? '—'}
+                                  </td>
                                 )}
                                 <td className="num mono cell-nowrap amount-debit">
                                   {txn.debit_minor > 0
@@ -829,20 +885,13 @@ export function StagingReviewView({
                                   )}
                                 </td>
                                 <td className="sticky-actions-col">
-                                  <div style={{ display: 'flex', gap: 4 }}>
-                                    <button
-                                      type="button"
-                                      className="btn btn-sm btn-ghost"
-                                      aria-expanded={isExpanded}
-                                      onClick={() =>
-                                        setExpandedRowId(isExpanded ? null : txn.id)
-                                      }
-                                    >
-                                      {isExpanded ? 'Hide PDF' : 'PDF'}
-                                    </button>
+                                  <div className="table-actions-row" style={{ maxWidth: 132 }}>
                                     {!isApproved && (
                                       <>
                                         <button
+                                          ref={(el) => {
+                                            editBtnRefs.current[txn.id] = el;
+                                          }}
                                           type="button"
                                           className="btn btn-sm btn-ghost"
                                           onClick={() => startEdit(txn)}
@@ -859,6 +908,19 @@ export function StagingReviewView({
                                         </button>
                                       </>
                                     )}
+                                    <button
+                                      ref={(el) => {
+                                        sourceBtnRefs.current[txn.id] = el;
+                                      }}
+                                      type="button"
+                                      className="btn btn-sm btn-ghost"
+                                      aria-expanded={isExpanded}
+                                      onClick={() =>
+                                        setExpandedRowId(isExpanded ? null : txn.id)
+                                      }
+                                    >
+                                      {isExpanded ? 'Hide source line' : 'View source line'}
+                                    </button>
                                   </div>
                                 </td>
                               </>
@@ -912,7 +974,7 @@ export function StagingReviewView({
                     })}
                   </tbody>
                 </table>
-              </div>
+              </ScrollableTable>
 
               {/* Approval / Audit Gate */}
               <div className="approval-bar">
@@ -960,6 +1022,7 @@ export function StagingReviewView({
                       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                         {!confirmDelete ? (
                           <button
+                            ref={deleteBtnRef}
                             type="button"
                             className="btn btn-danger btn-sm"
                             onClick={() => setConfirmDelete(true)}
@@ -983,7 +1046,10 @@ export function StagingReviewView({
                               type="button"
                               className="btn btn-sm"
                               disabled={deleting}
-                              onClick={() => setConfirmDelete(false)}
+                              onClick={() => {
+                                restoreFocusRef.current = { kind: 'delete' };
+                                setConfirmDelete(false);
+                              }}
                             >
                               Cancel
                             </button>

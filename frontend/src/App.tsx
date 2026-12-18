@@ -42,9 +42,18 @@ function writeUrlState(tab: ActiveTab, stmtId: number | null, replace = false) {
   }
   const nextUrl = `${window.location.pathname}?${params.toString()}`;
   if (replace) {
-    window.history.replaceState(null, '', nextUrl);
+    window.history.replaceState(window.history.state, '', nextUrl);
   } else {
-    window.history.pushState(null, '', nextUrl);
+    const prevState =
+      window.history.state && typeof window.history.state === 'object'
+        ? (window.history.state as Record<string, unknown>)
+        : {};
+    window.history.replaceState(
+      { ...prevState, scrollY: window.scrollY },
+      '',
+      window.location.href,
+    );
+    window.history.pushState({ scrollY: 0 }, '', nextUrl);
   }
 }
 
@@ -65,6 +74,9 @@ export function App() {
   // Lifted Upload queue persists across tab switches.
   const [uploadQueue, setUploadQueue] = useState<UploadQueueEntry[]>([]);
 
+  // Lifted unapplied rules reminder survives navigation across tabs.
+  const [hasUnappliedRuleChanges, setHasUnappliedRuleChanges] = useState(false);
+
   // Drill-down filter state when jumping from Insights -> Approved Ledger
   const [ledgerDrill, setLedgerDrill] = useState<LedgerDrillOptions>({});
 
@@ -79,6 +91,7 @@ export function App() {
         setSelectedStatementIdState(nextStmtId);
       }
       writeUrlState(nextTab, resolvedStmt);
+      window.scrollTo(0, 0);
     },
     [selectedStatementId],
   );
@@ -94,10 +107,19 @@ export function App() {
   );
 
   useEffect(() => {
-    const onPopState = () => {
+    const onPopState = (event: PopStateEvent) => {
       const next = readUrlState();
       setActiveTabState(next.tab);
       setSelectedStatementIdState(next.stmtId);
+      const savedState =
+        event.state && typeof event.state === 'object'
+          ? (event.state as { scrollY?: unknown })
+          : null;
+      const targetY =
+        savedState && typeof savedState.scrollY === 'number' ? savedState.scrollY : 0;
+      window.requestAnimationFrame(() => {
+        window.scrollTo(0, targetY);
+      });
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -220,9 +242,22 @@ export function App() {
               id="nav-tab-rules"
               className={`nav-tab${activeTab === 'rules' ? ' active' : ''}`}
               aria-current={activeTab === 'rules' ? 'page' : undefined}
+              aria-label={
+                hasUnappliedRuleChanges
+                  ? 'Rules (unapplied rule changes pending)'
+                  : undefined
+              }
+              title={
+                hasUnappliedRuleChanges
+                  ? 'Rules — unapplied changes pending'
+                  : undefined
+              }
               onClick={() => navigateTab('rules')}
             >
               Rules
+              {hasUnappliedRuleChanges && (
+                <span className="count-pill-dot" aria-hidden="true" />
+              )}
             </button>
           </nav>
 
@@ -246,9 +281,25 @@ export function App() {
         </div>
       </header>
 
+      {hasUnappliedRuleChanges && activeTab !== 'rules' && (
+        <div className="unapplied-banner" role="status">
+          <span>
+            You have rule changes that have not been applied to past transactions yet.
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => navigateTab('rules')}
+          >
+            Open Rules
+          </button>
+        </div>
+      )}
+
       <main className="main-container">
         {activeTab === 'insights' && (
           <InsightsView
+            statements={statements}
             refreshToken={insightsRefreshToken}
             onDrillToLedger={drillToLedger}
             onNavigateTab={(t) => navigateTab(t)}
@@ -297,6 +348,8 @@ export function App() {
           <RulesView
             banks={bankNames}
             prefill={rulePrefill}
+            hasUnappliedChanges={hasUnappliedRuleChanges}
+            onUnappliedChangesChange={setHasUnappliedRuleChanges}
             onPrefillConsumed={() => setRulePrefill(null)}
             onRulesApplied={() => void refreshAll()}
           />

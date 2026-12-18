@@ -12,6 +12,8 @@ import type {
   LedgerTransaction,
   RuleDirection,
 } from '../api/types';
+import { DateRangeControl } from '../components/DateRangeControl';
+import { ScrollableTable } from '../components/ScrollableTable';
 import {
   ENTRY_KIND_OPTIONS,
   formatEntryKind,
@@ -83,6 +85,41 @@ export function LedgerView({
   const [savingTxId, setSavingTxId] = useState<number | null>(null);
 
   const tableTopRef = useRef<HTMLDivElement | null>(null);
+  const categoryPillRefs = useRef<Record<number, HTMLButtonElement | null>>({});
+  const sourceBtnRefs = useRef<Record<number, HTMLButtonElement | null>>({});
+  const restoreFocusRef = useRef<{ kind: 'category' | 'source'; id: number } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    const pending = restoreFocusRef.current;
+    if (!pending) return;
+    if (pending.kind === 'category' && editingTxId === null) {
+      restoreFocusRef.current = null;
+      categoryPillRefs.current[pending.id]?.focus();
+    } else if (pending.kind === 'source' && expandedId === null) {
+      restoreFocusRef.current = null;
+      sourceBtnRefs.current[pending.id]?.focus();
+    }
+  }, [editingTxId, expandedId]);
+
+  useEffect(() => {
+    if (editingTxId === null && expandedId === null) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (editingTxId !== null) {
+        e.preventDefault();
+        restoreFocusRef.current = { kind: 'category', id: editingTxId };
+        setEditingTxId(null);
+      } else if (expandedId !== null) {
+        e.preventDefault();
+        restoreFocusRef.current = { kind: 'source', id: expandedId };
+        setExpandedId(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [editingTxId, expandedId]);
 
   useEffect(() => {
     setCategoryFilter(initialCategoryId ? String(initialCategoryId) : '');
@@ -399,37 +436,19 @@ export function LedgerView({
             </select>
           </div>
 
-          <div className="field-group">
-            <label htmlFor="ledger-date-from" className="field-label">
-              From
-            </label>
-            <input
-              id="ledger-date-from"
-              type="date"
-              className="input mono"
-              value={dateFrom}
-              onChange={(e) => {
-                setDateFrom(e.target.value);
-                setOffset(0);
-              }}
-            />
-          </div>
-
-          <div className="field-group">
-            <label htmlFor="ledger-date-to" className="field-label">
-              To
-            </label>
-            <input
-              id="ledger-date-to"
-              type="date"
-              className="input mono"
-              value={dateTo}
-              onChange={(e) => {
-                setDateTo(e.target.value);
-                setOffset(0);
-              }}
-            />
-          </div>
+          <DateRangeControl
+            idPrefix="ledger"
+            dateFrom={dateFrom}
+            dateTo={dateTo}
+            onChangeFrom={(val) => {
+              setDateFrom(val);
+              setOffset(0);
+            }}
+            onChangeTo={(val) => {
+              setDateTo(val);
+              setOffset(0);
+            }}
+          />
 
           {hasActiveFilters && (
             <button
@@ -523,13 +542,13 @@ export function LedgerView({
 
         {data && data.items.length > 0 && (
           <div className={loading ? 'busy-fade' : undefined}>
-            <div className="table-wrap">
+            <ScrollableTable>
               <table className="data-table">
                 <thead>
                   <tr>
                     <th scope="col">Date</th>
                     <th scope="col">Bank</th>
-                    <th scope="col" style={{ minWidth: 230 }}>
+                    <th scope="col" className="desc-col">
                       Merchant / Description
                     </th>
                     <th scope="col">Category</th>
@@ -557,8 +576,8 @@ export function LedgerView({
                       <Fragment key={txn.id}>
                         <tr>
                           <td className="mono cell-nowrap">{txn.transaction_date}</td>
-                          <td className="cell-nowrap">{txn.bank_name ?? 'Unknown'}</td>
-                          <td>
+                          <td style={{ wordBreak: 'break-word' }}>{txn.bank_name ?? 'Unknown'}</td>
+                          <td className="desc-col">
                             <div style={{ fontWeight: 600 }}>
                               {txn.merchant_normalized || txn.description}
                             </div>
@@ -632,7 +651,13 @@ export function LedgerView({
                                 <button
                                   type="button"
                                   className="btn btn-sm btn-ghost"
-                                  onClick={() => setEditingTxId(null)}
+                                  onClick={() => {
+                                    restoreFocusRef.current = {
+                                      kind: 'category',
+                                      id: txn.id,
+                                    };
+                                    setEditingTxId(null);
+                                  }}
                                 >
                                   Cancel
                                 </button>
@@ -647,6 +672,9 @@ export function LedgerView({
                                 }}
                               >
                                 <button
+                                  ref={(el) => {
+                                    categoryPillRefs.current[txn.id] = el;
+                                  }}
                                   type="button"
                                   className="category-pill-btn"
                                   onClick={() => openRowEditor(txn)}
@@ -690,6 +718,9 @@ export function LedgerView({
                           <td className="mono cell-nowrap">{txn.currency}</td>
                           <td className="cell-nowrap">
                             <button
+                              ref={(el) => {
+                                sourceBtnRefs.current[txn.id] = el;
+                              }}
                               type="button"
                               className="btn btn-sm btn-ghost mono"
                               aria-expanded={isExpanded}
@@ -750,7 +781,7 @@ export function LedgerView({
                   })}
                 </tbody>
               </table>
-            </div>
+            </ScrollableTable>
 
             <div
               style={{
