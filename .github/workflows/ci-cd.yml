@@ -104,7 +104,7 @@ jobs:
           done
 
           curl -sf http://127.0.0.1:8000/api/health | grep -q '"status":"ok"'
-          curl -sf http://127.0.0.1:8000/ | grep -q 'LedgerGate'
+          curl -sf http://127.0.0.1:8000/ | grep -q 'PLEDGE'
           docker exec ledgergate-smoke /app/scripts/backup_sqlite.sh /app/data/expenses.db /app/backups
 
       - name: Log in to GitHub Container Registry (GHCR)

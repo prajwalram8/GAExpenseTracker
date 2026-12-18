@@ -22,6 +22,7 @@ import {
   isNegativeAmount,
   isZeroAmount,
 } from '../utils/format';
+import { categoryColorStyle } from '../utils/theme';
 
 export interface LedgerDrillOptions {
   categoryId?: number | null;
@@ -622,14 +623,13 @@ export function InsightsView({
               <KpiStatCard
                 label="Biggest Category Shift"
                 value={
-                  <span style={{ fontSize: 18, fontFamily: 'var(--font-sans)', lineHeight: 1.25 }}>
+                  <span style={{ fontSize: 16, lineHeight: 1.25 }}>
                     <span
                       className="cat-dot"
-                      style={{
-                        background: fair.topMover.category_color,
-                        marginRight: 7,
+                      style={categoryColorStyle(fair.topMover.category_color, {
+                        marginRight: 8,
                         verticalAlign: 'middle',
-                      }}
+                      })}
                     />
                     {fair.topMover.category_name}
                   </span>
@@ -788,12 +788,12 @@ export function InsightsView({
                           <span className="cat-label">
                             <span
                               className="cat-dot"
-                              style={{ background: cat.color_hex }}
+                              style={categoryColorStyle(cat.color_hex)}
                             />
                             {cat.name}
                             <span className="cat-tx-count">({cat.tx_count})</span>
                           </span>
-                          <span className="mono" style={{ fontSize: 12.5 }}>
+                          <span style={{ fontSize: 13, fontVariantNumeric: 'tabular-nums' }}>
                             <strong>{formatMoney(cat.net_spend)}</strong>{' '}
                             <span style={{ color: 'var(--ink-muted)' }}>
                               {cat.share_pct}%
@@ -803,10 +803,9 @@ export function InsightsView({
                         <div className="cat-track">
                           <div
                             className="cat-fill"
-                            style={{
+                            style={categoryColorStyle(cat.color_hex, {
                               width: `${widthPct}%`,
-                              background: cat.color_hex,
-                            }}
+                            })}
                           />
                         </div>
                       </button>
@@ -938,7 +937,7 @@ export function InsightsView({
                             <span className="cat-pill-inline">
                               <span
                                 className="cat-dot"
-                                style={{ background: m.category_color }}
+                                style={categoryColorStyle(m.category_color)}
                               />
                               {m.category_name}
                             </span>

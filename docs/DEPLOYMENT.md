@@ -1,8 +1,8 @@
-# Deployment Guide — LedgerGate on a Private VPS with Cloudflare Tunnel
+# Deployment Guide — PLEDGE on a Private VPS with Cloudflare Tunnel
 
-This guide walks you step-by-step through deploying **LedgerGate** on your own private VPS (Ubuntu/Debian) using **Docker**, **Cloudflare Tunnel**, **Cloudflare Zero Trust Access**, and **GitHub Actions CI/CD**.
+This guide walks you step-by-step through deploying **PLEDGE** (**P**ersonal **Ledge**r) on your own private VPS (Ubuntu/Debian) using **Docker**, **Cloudflare Tunnel**, **Cloudflare Zero Trust Access**, and **GitHub Actions CI/CD**.
 
-You do **not** need to install Python, Node.js, Nginx, or manage SSL certificates on your VPS — everything runs inside one Docker container backed by a single SQLite file on disk.
+You do **not** need to install Python, Node.js, Nginx, or manage SSL certificates on your VPS — everything runs inside one Docker container backed by a single SQLite file on disk. *(Note: infrastructure identifiers such as the `ledgergate` container name, `/srv/ledgergate`, `expenses.db`, and `LEDGERGATE_IMAGE` stay unchanged so existing deployments upgrade seamlessly.)*
 
 ---
 
@@ -18,7 +18,7 @@ Cloudflare Zero Trust Access  ──▶ Blocks everyone except your approved ema
 Cloudflare Tunnel (cloudflared)
       │  Private encrypted tunnel (zero open VPS ports)
       ▼
-LedgerGate Docker Container (127.0.0.1:8000)
+PLEDGE Docker Container (127.0.0.1:8000)
       │  FastAPI serves both /api/* and the built React UI
       ▼
 Persistent VPS Folder: /srv/ledgergate/data/expenses.db
@@ -41,12 +41,12 @@ Persistent VPS Folder: /srv/ledgergate/data/expenses.db
 
 ## Step 1: Lock Down Access with Cloudflare Zero Trust Access *(Do This First)*
 
-LedgerGate is a single-user personal finance app and does **not** have a built-in login screen. Protect your subdomain at Cloudflare's edge **before** exposing it through your tunnel:
+PLEDGE is a single-user personal finance app and does **not** have a built-in login screen. Protect your subdomain at Cloudflare's edge **before** exposing it through your tunnel:
 
 1. Go to the **Cloudflare Zero Trust** dashboard → **Access** → **Applications**.
 2. Click **Add an application** → **Self-hosted**.
 3. Configure the application:
-   - **Application name:** `LedgerGate`
+   - **Application name:** `PLEDGE`
    - **Session duration:** `24 hours` (or `7 days` for convenience)
    - **Subdomain / Domain:** e.g. `expenses.yourdomain.com`
 4. Add an **Access Policy**:
@@ -61,7 +61,7 @@ Now anyone visiting `https://expenses.yourdomain.com` must verify via Cloudflare
 
 ## Step 2: Prepare the App Folder on Your VPS
 
-SSH into your VPS and create a dedicated folder for LedgerGate's configuration, SQLite database, and backups:
+SSH into your VPS and create a dedicated folder for PLEDGE's configuration, SQLite database, and backups:
 
 ```bash
 mkdir -p /srv/ledgergate/data /srv/ledgergate/backups /srv/ledgergate/scripts
@@ -87,17 +87,17 @@ If you switch `GAExpenseTracker` (or its GHCR package) to **Private**, authentic
 
 ---
 
-## Step 3: Start LedgerGate & Connect Cloudflare Tunnel
+## Step 3: Start PLEDGE & Connect Cloudflare Tunnel
 
 Choose **Option A** if `cloudflared` is already installed on your VPS host, or **Option B** if you want `cloudflared` managed inside this `docker-compose.yml`.
 
 ### Option A: Host-Installed `cloudflared` *(Most Common)*
-1. Start LedgerGate (plus Watchtower so future merges to `main` deploy automatically):
+1. Start PLEDGE (plus Watchtower so future merges to `main` deploy automatically):
    ```bash
    cd /srv/ledgergate
    docker compose --profile autoupdate up -d
    ```
-   > LedgerGate binds strictly to `127.0.0.1:8000` on your VPS, so it is **not** reachable from the public internet.
+   > PLEDGE binds strictly to `127.0.0.1:8000` on your VPS, so it is **not** reachable from the public internet.
 2. Verify it is healthy locally on the VPS:
    ```bash
    curl -s http://127.0.0.1:8000/api/health
@@ -107,7 +107,7 @@ Choose **Option A** if `cloudflared` is already installed on your VPS host, or *
    - **Subdomain:** `expenses` (pick your domain)
    - **Service Type:** `HTTP`
    - **URL:** `127.0.0.1:8000`
-4. Visit `https://expenses.yourdomain.com` in your browser, complete the Cloudflare Access login, and LedgerGate will load.
+4. Visit `https://expenses.yourdomain.com` in your browser, complete the Cloudflare Access login, and PLEDGE will load.
 
 ### Option B: Containerized `cloudflared` via Docker Compose
 1. In **Cloudflare Zero Trust → Networks → Tunnels**, copy your Tunnel Token.
@@ -151,13 +151,13 @@ sequenceDiagram
     participant GHA as "GitHub Actions (.github/workflows/ci-cd.yml)"
     participant GHCR as "GitHub Container Registry (ghcr.io)"
     participant WT as "Watchtower on VPS (optional)"
-    participant App as "LedgerGate Container (127.0.0.1:8000)"
+    participant App as "PLEDGE Container (127.0.0.1:8000)"
     participant DB as "VPS Disk (/srv/ledgergate/data)"
 
     Dev->>GH: 1. Push branch or open Pull Request
     GH->>GHA: Trigger CI checks
     GHA->>GHA: Job 1: pytest -v (synthetic PDFs + API)
-    GHA->>GHA: Job 2: npm run build (TypeScript + Vite)
+    GHA->>GHA: Job 2: lint + check:css + vitest + npm run build
     GHA->>GHA: Job 3: docker build + live container smoke test
     Note over GHA,GHCR: Feature branches stop after smoke test (no image published yet)
 
@@ -199,7 +199,7 @@ sequenceDiagram
 
 ## Step 5: Automated Safe SQLite Backups & Restore
 
-Because LedgerGate runs SQLite in **WAL mode**, never back up `/srv/ledgergate/data/expenses.db` with a plain `cp` while the app is running. Always use the included `backup_sqlite.sh` script, which uses SQLite's safe online backup API and runs `PRAGMA integrity_check` automatically.
+Because PLEDGE runs SQLite in **WAL mode**, never back up `/srv/ledgergate/data/expenses.db` with a plain `cp` while the app is running. Always use the included `backup_sqlite.sh` script, which uses SQLite's safe online backup API and runs `PRAGMA integrity_check` automatically.
 
 ### Test a Manual Backup Now
 ```bash

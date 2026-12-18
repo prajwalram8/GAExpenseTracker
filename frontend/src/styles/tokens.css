@@ -1,48 +1,164 @@
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+
+  /* Surfaces */
+  --bg-canvas: #F6F8F7;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #EDF2F0;
+  --bg-hover: #E3EAE7;
+
+  /* Text */
+  --ink-primary: #0C1A17;
+  --ink-secondary: #42534E;
+  --ink-muted: #5A6964;
+
+  /* Borders */
+  --border-subtle: #DDE5E2;
+  --border-strong: #7C8C86;
+
+  /* Primary accent (PLEDGE emerald) */
+  --accent-primary: #0B7A5B;
+  --accent-primary-hover: #086148;
+  --on-accent: #FFFFFF;
+  --accent-primary-soft: #E2F4ED;
+
+  /* Semantic status */
+  --status-pass-fg: #0B7A5B;
+  --status-pass-bg: #E2F4ED;
+  --status-pass-border: #8FD4BC;
+
+  --status-flag-fg: #8A4B00;
+  --status-flag-bg: #FFF4E0;
+  --status-flag-soft: #FFF9EE;
+  --status-flag-border: #E5B869;
+  --status-flag-divider: rgba(138, 75, 0, 0.18);
+
+  --status-err-fg: #B42318;
+  --status-err-bg: #FEF1EF;
+  --status-err-bg-hover: #FDE3DF;
+  --status-err-border: #EEAAA2;
+
+  --status-neutral-fg: #42534E;
+  --status-neutral-bg: #EDF2F0;
+  --status-neutral-border: #C5D1CC;
+
+  /* Chrome & elevation */
+  --topbar-bg: rgba(255, 255, 255, 0.92);
+  --focus-ring: rgba(11, 122, 91, 0.24);
+  --on-ink-primary: #FFFFFF;
+  --overlay-backdrop: rgba(12, 26, 23, 0.44);
+  --edge-fade-color: rgba(12, 26, 23, 0.10);
+  --sticky-col-shadow: -4px 0 8px rgba(12, 26, 23, 0.08);
+  --sticky-left-shadow: 2px 0 6px rgba(12, 26, 23, 0.05);
+
+  --shadow-sm: 0 1px 2px rgba(12, 26, 23, 0.05);
+  --shadow-md: 0 8px 24px rgba(12, 26, 23, 0.10);
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --bg-canvas: #0A1210;
+  --bg-surface: #111C19;
+  --bg-subtle: #182622;
+  --bg-hover: #20312C;
+
+  /* Text */
+  --ink-primary: #E8F0ED;
+  --ink-secondary: #B3C2BC;
+  --ink-muted: #93A49D;
+
+  /* Borders */
+  --border-subtle: #263832;
+  --border-strong: #647870;
+
+  /* Primary accent (PLEDGE emerald) */
+  --accent-primary: #3FCF9F;
+  --accent-primary-hover: #6BDDB7;
+  --on-accent: #04231A;
+  --accent-primary-soft: #12352B;
+
+  /* Semantic status */
+  --status-pass-fg: #3FCF9F;
+  --status-pass-bg: #12352B;
+  --status-pass-border: #21634E;
+
+  --status-flag-fg: #F2B45C;
+  --status-flag-bg: #33240F;
+  --status-flag-soft: #241C10;
+  --status-flag-border: #6E4D1B;
+  --status-flag-divider: rgba(242, 180, 92, 0.22);
+
+  --status-err-fg: #FF9A8F;
+  --status-err-bg: #3A1815;
+  --status-err-bg-hover: #4C1F1B;
+  --status-err-border: #7A322C;
+
+  --status-neutral-fg: #B3C2BC;
+  --status-neutral-bg: #182622;
+  --status-neutral-border: #314740;
+
+  /* Chrome & elevation (surface + border separation rather than heavy shadows) */
+  --topbar-bg: rgba(17, 28, 25, 0.92);
+  --focus-ring: rgba(63, 207, 159, 0.28);
+  --on-ink-primary: #0A1210;
+  --overlay-backdrop: rgba(3, 8, 7, 0.68);
+  --edge-fade-color: rgba(0, 0, 0, 0.36);
+  --sticky-col-shadow: -4px 0 10px rgba(0, 0, 0, 0.32);
+  --sticky-left-shadow: 2px 0 8px rgba(0, 0, 0, 0.28);
+
+  --shadow-sm: none;
+  --shadow-md: 0 0 0 1px var(--border-subtle), 0 12px 28px rgba(0, 0, 0, 0.42);
+}
+
 :root {
-  /* Warm paper financial-ledger palette (WCAG 2.1 AA verified) */
-  --bg-canvas: #f7f6f2;
-  --bg-surface: #ffffff;
-  --bg-subtle: #f1efe9;
-  --bg-hover: #eae7df;
-
-  --ink-primary: #14191f;
-  --ink-secondary: #434e59;
-  --ink-muted: #56606b;
-
-  --border-subtle: #e2dfd5;
-  --border-strong: #989282;
-
-  /* Semantic financial status colors */
-  --accent-primary: #0f766e;
-  --accent-primary-hover: #0b5c56;
-  --accent-primary-soft: #e6f4f1;
-
-  --status-pass-fg: #0f766e;
-  --status-pass-bg: #e6f4f1;
-  --status-pass-border: #9fd3c8;
-
-  --status-flag-fg: #9a5404;
-  --status-flag-bg: #fef5e7;
-  --status-flag-border: #e9be74;
-
-  --status-err-fg: #b42318;
-  --status-err-bg: #fef3f2;
-  --status-err-border: #f0ada8;
-
-  --status-neutral-fg: #475467;
-  --status-neutral-bg: #f2f4f7;
-  --status-neutral-border: #cfd7e0;
-
-  /* Zero-dependency local-first system typography */
-  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  /* Bundled local typography (zero external CDNs) */
+  --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
 
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
+  /* Strict type scale: 12, 13, 14, 16, 20, 28, 40px */
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-md: 16px;
+  --text-lg: 20px;
+  --text-xl: 28px;
+  --text-hero: 40px;
 
-  --shadow-sm: 0 1px 2px rgba(20, 25, 31, 0.05);
-  --shadow-md: 0 6px 18px rgba(20, 25, 31, 0.08);
+  /* Strict weights: 400, 500, 600 */
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
 
-  --transition-fast: 140ms ease;
+  /* Strict spacing scale: 4, 8, 12, 16, 24, 32, 48px */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 48px;
+
+  /* Radii: 8px controls, 12px cards, 9999px chips */
+  --radius-control: 8px;
+  --radius-card: 12px;
+  --radius-chip: 9999px;
+  --radius-sm: var(--radius-control);
+  --radius-md: var(--radius-card);
+  --radius-lg: var(--radius-card);
+
+  /* Control heights & container width */
+  --control-height: 40px;
+  --control-height-compact: 32px;
+  --page-max-width: 1200px;
+
+  --transition-fast: 150ms ease;
+}
+
+@media (pointer: coarse) {
+  :root {
+    --control-height: 44px;
+  }
 }

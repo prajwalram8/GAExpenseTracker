@@ -3,12 +3,38 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#F6F8F7" />
     <meta
       name="description"
-      content="LedgerGate — Local-first personal expense tracker with verified statement review, deterministic rules, and spending insights."
+      content="PLEDGE — Personal Ledger. See where your money went with verified statement review, deterministic rules, and spending insights."
     />
-    <title>LedgerGate — Local-First Personal Expense Tracker</title>
+    <title>PLEDGE — See where your money went.</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script>
+      (function () {
+        var pref = 'system';
+        try {
+          var stored = localStorage.getItem('pledge-theme');
+          if (stored === 'light' || stored === 'dark' || stored === 'system') {
+            pref = stored;
+          }
+        } catch (e) {}
+        var isDark =
+          pref === 'dark' ||
+          (pref === 'system' &&
+            typeof window.matchMedia === 'function' &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches);
+        var resolved = isDark ? 'dark' : 'light';
+        var root = document.documentElement;
+        root.setAttribute('data-theme', resolved);
+        root.setAttribute('data-theme-pref', pref);
+        root.style.colorScheme = resolved;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) {
+          meta.setAttribute('content', isDark ? '#0A1210' : '#F6F8F7');
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

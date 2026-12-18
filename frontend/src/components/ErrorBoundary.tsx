@@ -1,4 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { BRAND } from '../brand';
+import { PledgeLogo } from './PledgeLogo';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -20,7 +22,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error('LedgerGate ErrorBoundary caught:', error, info.componentStack);
+    console.error(`${BRAND.name} ErrorBoundary caught:`, error, info.componentStack);
   }
 
   render() {
@@ -29,6 +31,9 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
         <div className="app-shell">
           <main className="main-container">
             <div className="surface surface-pad" role="alert">
+              <div style={{ marginBottom: 16 }}>
+                <PledgeLogo />
+              </div>
               <h1 className="page-title" style={{ marginBottom: 8 }}>
                 Something went wrong
               </h1>

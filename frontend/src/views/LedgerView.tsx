@@ -22,6 +22,7 @@ import {
   getErrorMessage,
   isZeroAmount,
 } from '../utils/format';
+import { categoryColorStyle } from '../utils/theme';
 
 export interface RulePrefillFromTransaction {
   name: string;
@@ -682,7 +683,7 @@ export function LedgerView({
                                 >
                                   <span
                                     className="cat-dot"
-                                    style={{ background: txn.category_color }}
+                                    style={categoryColorStyle(txn.category_color)}
                                   />
                                   <span>{txn.category_name}</span>
                                 </button>

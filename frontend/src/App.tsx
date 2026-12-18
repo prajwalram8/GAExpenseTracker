@@ -1,10 +1,20 @@
 import { useCallback, useEffect, useState } from 'react';
+import { BRAND } from './brand';
 import {
   checkHealth,
   getStatementCoverage,
   listStatements,
 } from './api/client';
 import type { CoverageMatrixResponse, StatementSummary } from './api/types';
+import { PledgeLogo } from './components/PledgeLogo';
+import {
+  Menu,
+  MonitorIcon,
+  MoonIcon,
+  SettingsIcon,
+  SunIcon,
+} from './components/ui';
+import { useTheme } from './utils/theme';
 import { InsightsView, type LedgerDrillOptions } from './views/InsightsView';
 import { LedgerView, type RulePrefillFromTransaction } from './views/LedgerView';
 import { RulesView } from './views/RulesView';
@@ -59,6 +69,7 @@ function writeUrlState(tab: ActiveTab, stmtId: number | null, replace = false) {
 
 export function App() {
   const initial = readUrlState();
+  const { preference, setPreference } = useTheme();
   const [activeTab, setActiveTabState] = useState<ActiveTab>(initial.tab);
   const [selectedStatementId, setSelectedStatementIdState] = useState<number | null>(
     initial.stmtId,
@@ -66,6 +77,10 @@ export function App() {
   const [health, setHealth] = useState<'checking' | 'ok' | 'err'>('checking');
   const [statements, setStatements] = useState<StatementSummary[]>([]);
   const [coverage, setCoverage] = useState<CoverageMatrixResponse | null>(null);
+
+  useEffect(() => {
+    document.title = BRAND.fullTitle;
+  }, []);
 
   // Separate refresh tokens so inline Ledger edits never unmount/flash the Ledger table.
   const [insightsRefreshToken, setInsightsRefreshToken] = useState(0);
@@ -174,10 +189,7 @@ export function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="topbar-inner">
-          <div className="brand">
-            <span className="brand-mark">LedgerGate</span>
-            <span className="brand-subtitle">Local-First Expense Tracker</span>
-          </div>
+          <PledgeLogo showTagline />
 
           <nav className="nav-tabs" aria-label="Primary navigation">
             <button
@@ -261,22 +273,56 @@ export function App() {
             </button>
           </nav>
 
-          <div
-            className="health-chip"
-            role="status"
-            aria-live="polite"
-            title="Local FastAPI backend connection status"
-          >
-            <span
-              className={`health-dot ${
-                health === 'ok' ? 'ok' : health === 'err' ? 'err' : ''
-              }`}
+          <div className="topbar-actions">
+            <div
+              className="health-chip"
+              role="status"
+              aria-live="polite"
+              title="Local FastAPI backend connection status"
+            >
+              <span
+                className={`health-dot ${
+                  health === 'ok' ? 'ok' : health === 'err' ? 'err' : ''
+                }`}
+              />
+              {health === 'ok'
+                ? 'Local API Ready'
+                : health === 'err'
+                  ? 'API Offline'
+                  : 'Connecting…'}
+            </div>
+
+            <Menu
+              triggerId="btn-settings-menu"
+              triggerLabel="Settings"
+              triggerAriaLabel="Settings and appearance"
+              triggerIcon={<SettingsIcon size={14} />}
+              align="right"
+              items={[
+                { type: 'section', id: 'theme-heading', label: 'Appearance' },
+                {
+                  id: 'theme-system',
+                  label: 'Theme: System',
+                  icon: <MonitorIcon size={14} />,
+                  checked: preference === 'system',
+                  onSelect: () => setPreference('system'),
+                },
+                {
+                  id: 'theme-light',
+                  label: 'Theme: Light',
+                  icon: <SunIcon size={14} />,
+                  checked: preference === 'light',
+                  onSelect: () => setPreference('light'),
+                },
+                {
+                  id: 'theme-dark',
+                  label: 'Theme: Dark',
+                  icon: <MoonIcon size={14} />,
+                  checked: preference === 'dark',
+                  onSelect: () => setPreference('dark'),
+                },
+              ]}
             />
-            {health === 'ok'
-              ? 'Local API Ready'
-              : health === 'err'
-                ? 'API Offline'
-                : 'Connecting…'}
           </div>
         </div>
       </header>
