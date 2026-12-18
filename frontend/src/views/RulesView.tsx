@@ -28,6 +28,7 @@ import {
   formatMoney,
   getErrorMessage,
 } from '../utils/format';
+import { categoryColorStyle } from '../utils/theme';
 import type { RulePrefillFromTransaction } from './LedgerView';
 
 interface RulesViewProps {
@@ -105,7 +106,7 @@ export function RulesView({
   // New Category Form State
   const [catName, setCatName] = useState('');
   const [catKind, setCatKind] = useState<EntryKind>('EXPENSE');
-  const [catColor, setCatColor] = useState('#0f766e');
+  const [catColor, setCatColor] = useState('#0B7A5B');
   const [catIsSpend, setCatIsSpend] = useState(true);
 
   const formRef = useRef<HTMLElement | null>(null);
@@ -937,7 +938,7 @@ export function RulesView({
                         <span className="cat-pill-inline">
                           <span
                             className="cat-dot"
-                            style={{ background: r.category_color }}
+                            style={categoryColorStyle(r.category_color)}
                           />
                           {r.category_name}
                         </span>
@@ -1103,7 +1104,7 @@ export function RulesView({
               style={{ padding: '5px 10px', gap: 7 }}
               title={`${c.name} · Default type: ${formatEntryKind(c.default_entry_kind)}`}
             >
-              <span className="cat-dot" style={{ background: c.color_hex }} />
+              <span className="cat-dot" style={categoryColorStyle(c.color_hex)} />
               {c.name}
               <span className="mono" style={{ color: 'var(--ink-muted)' }}>
                 ({c.transaction_count})

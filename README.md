@@ -1,6 +1,6 @@
-# LedgerGate — Local-First Personal Expense Tracker
+# PLEDGE — See Where Your Money Went
 
-A deterministic, privacy-first personal expense tracker with a **6-stage PDF statement parser**, **explicit Staging Gate verification**, **priority-ordered categorization rules**, and **month-over-month spending insights**.
+**PLEDGE** (**P**ersonal **Ledge**r) is a deterministic, privacy-first personal expense tracker with a **6-stage PDF statement parser**, **explicit Staging Gate verification**, **priority-ordered categorization rules**, and **month-over-month spending insights**.
 
 ---
 
@@ -53,10 +53,10 @@ Open `http://localhost:5173` (Vite proxies `/api/*` requests to `127.0.0.1:8000`
 
 > For the complete step-by-step setup, rollback, backup, restore, and troubleshooting runbook, see **[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)**.
 
-In production, LedgerGate builds into a **single Docker container** where FastAPI serves both `/api/*` and the compiled React UI (`frontend/dist/`) on port `8000`. Your SQLite database stays outside the container in `./data/expenses.db`.
+In production, PLEDGE builds into a **single Docker container** where FastAPI serves both `/api/*` and the compiled React UI (`frontend/dist/`) on port `8000`. Your SQLite database stays outside the container in `./data/expenses.db`. *(Note: infrastructure identifiers such as the `ledgergate` container name, `/srv/ledgergate` folder, `expenses.db`, and environment variables stay unchanged so existing deployments upgrade seamlessly.)*
 
 ### Step 1: Put Cloudflare Zero Trust Access in Front of Your Subdomain *(Critical)*
-LedgerGate is a single-user local-first app without built-in user login screens. Protect your subdomain at Cloudflare's edge before pointing traffic to your VPS:
+PLEDGE is a single-user local-first app without built-in user login screens. Protect your subdomain at Cloudflare's edge before pointing traffic to your VPS:
 
 1. Open **Cloudflare Zero Trust** → **Access** → **Applications** → **Add an application** → **Self-hosted**.
 2. Set the hostname to your subdomain (for example, `expenses.yourdomain.com`).
@@ -82,16 +82,16 @@ cp .env.example .env
 
 *(Note: If you set this GitHub repository to Private, run `docker login ghcr.io` once on your VPS with a read-only GitHub Personal Access Token (`read:packages`) so Docker and Watchtower can pull your private container image.)*
 
-### Step 3: Start LedgerGate & Connect Cloudflare Tunnel
+### Step 3: Start PLEDGE & Connect Cloudflare Tunnel
 
 Pick whichever way you already run `cloudflared`:
 
 - **If `cloudflared` runs directly on your VPS host (most common):**
-  1. Start LedgerGate (plus Watchtower for automatic updates whenever you merge to `main`):
+  1. Start PLEDGE (plus Watchtower for automatic updates whenever you merge to `main`):
      ```bash
      docker compose --profile autoupdate up -d
      ```
-     LedgerGate binds **only to `127.0.0.1:8000`** — it is never exposed to the public internet.
+     PLEDGE binds **only to `127.0.0.1:8000`** — it is never exposed to the public internet.
   2. In **Cloudflare Zero Trust → Networks → Tunnels → Public Hostname**, add:
      - Subdomain/Domain: `expenses.yourdomain.com`
      - Service Type: `HTTP`
@@ -99,7 +99,7 @@ Pick whichever way you already run `cloudflared`:
 
 - **If you want `cloudflared` managed inside this same `docker-compose.yml`:**
   1. Paste your Tunnel token into `.env` (`CLOUDFLARE_TUNNEL_TOKEN=...`).
-  2. Start LedgerGate + Tunnel + Watchtower:
+  2. Start PLEDGE + Tunnel + Watchtower:
      ```bash
      docker compose --profile tunnel --profile autoupdate up -d
      ```
@@ -108,7 +108,7 @@ Pick whichever way you already run `cloudflared`:
 ### Step 4: How Continuous Integration & Deployment Works
 1. Every push or pull request runs **GitHub Actions** (`.github/workflows/ci-cd.yml`):
    - Runs the full `pytest` suite.
-   - Typechecks and builds the React frontend (`npm run build`).
+   - Lints, verifies static CSS classes, runs Vitest unit tests, and builds the React frontend.
    - Builds the Docker image and runs an automated smoke test (`/api/health`, static UI `/`, and online SQLite backup).
 2. Whenever you merge a PR to `main`, GitHub Actions builds and publishes a fresh container image to `ghcr.io/prajwalram8/gaexpensetracker:latest`.
 3. If `--profile autoupdate` (Watchtower) is running, your VPS pulls the updated image automatically within ~5 minutes while keeping `/srv/ledgergate/data/expenses.db` intact. (Or update manually anytime with `docker compose pull && docker compose up -d`.)

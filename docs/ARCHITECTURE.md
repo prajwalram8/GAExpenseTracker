@@ -1,18 +1,18 @@
-# LedgerGate Architecture & How It Works
+# PLEDGE Architecture & How It Works
 
-This document explains **what tools build each part of LedgerGate**, **how your PDF bank statements flow from upload to spending insights**, and **how the database keeps every cent/fil mathematically exact**.
+This document explains **what tools build each part of PLEDGE**, **how your PDF bank statements flow from upload to spending insights**, and **how the database keeps every cent/fil mathematically exact**.
 
 ---
 
 ## 1. Big-Picture Overview
 
-LedgerGate is built as **three clean layers** inside **one single deployable application**:
+PLEDGE is built as **three clean layers** inside **one single deployable application**:
 
 ```mermaid
 flowchart TD
     User["Your Browser (Laptop or Phone)"] -->|"HTTPS / Static Assets + /api/*"| FastAPI["FastAPI Backend (src/api)"]
 
-    subgraph SingleContainer["LedgerGate Application (Python 3.12 + Built React Static UI)"]
+    subgraph SingleContainer["PLEDGE Application (Python 3.12 + Built React Static UI)"]
         FastAPI -->|Serves compiled HTML/CSS/JS| StaticUI["React + TypeScript UI (frontend/dist)"]
         FastAPI -->|"PDF upload & Staging"| Parser["6-Stage PDF Parser (src/parser)"]
         FastAPI -->|"Rules & Insights"| Categorizer["Categorizer & Analytics (src/categorizer)"]
@@ -142,7 +142,7 @@ Bill payments, EPP conversions, and cashback redemptions are excluded from Net S
 
 ## 4. SQLite Database Schema
 
-LedgerGate stores all state in a single SQLite file (`expenses.db`) with WAL journal mode and foreign keys enabled:
+PLEDGE stores all state in a single SQLite file (`expenses.db`) with WAL journal mode and foreign keys enabled:
 
 ```mermaid
 erDiagram
